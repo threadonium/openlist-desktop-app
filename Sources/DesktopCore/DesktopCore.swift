@@ -226,7 +226,7 @@ public struct ServerConfig {
 public struct AgentRequest: Codable {
     public enum Action: String, Codable {
         case status, opened, start, stop, restart, takeOver, saveConfig, savePreferences
-        case mount, unmount, saveMount, removeMount
+        case mount, unmount, saveMount, removeMount, removeMountAndClearCache
     }
     public var action: Action
     public var profile: MountProfile?
@@ -249,6 +249,7 @@ public struct MountStatus: Codable, Equatable {
     public var queued: Int?
     public var uploading: Int?
     public var failed: Int?
+    public var hasCache: Bool?
     public init(_ state: String, mounted: Bool = false, queued: Int? = nil, uploading: Int? = nil, failed: Int? = nil) {
         self.state = state
         self.mounted = mounted

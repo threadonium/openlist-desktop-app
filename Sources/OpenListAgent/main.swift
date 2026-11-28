@@ -76,6 +76,10 @@ private func healthy(_ url: URL?) -> Bool {
 }
 
 private func nfsMounted(_ url: URL) -> Bool {
+    hasMount(at: url, type: "nfs")
+}
+
+private func hasMount(at url: URL, type: String? = nil, includingDescendants: Bool = false) -> Bool {
     var entries: UnsafeMutablePointer<statfs>?
     let count = getmntinfo(&entries, MNT_NOWAIT)
     guard let entries, count > 0 else { return false }
@@ -83,10 +87,11 @@ private func nfsMounted(_ url: URL) -> Bool {
     for index in 0..<Int(count) {
         let entry = entries[index]
         var path = entry.f_mntonname
-        var type = entry.f_fstypename
+        var fsName = entry.f_fstypename
         let name = withUnsafeBytes(of: &path) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
-        let fs = withUnsafeBytes(of: &type) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
-        if name == target && fs == "nfs" { return true }
+        let fs = withUnsafeBytes(of: &fsName) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        if (type == nil || fs == type),
+           name == target || (includingDescendants && name.hasPrefix(target + "/")) { return true }
     }
     return false
 }
@@ -187,15 +192,9 @@ private final class Supervisor {
                 try unmount(try savedProfile(request, in: prefs), prefs)
             case .saveMount:
                 try saveMount(request, prefs)
-            case .removeMount:
+            case .removeMount, .removeMountAndClearCache:
                 let profile = try savedProfile(request, in: prefs)
-                try unmount(profile, prefs)
-                if hasPendingCache(profile) {
-                    throw DesktopError.message("此挂载仍有缓存。请保留此配置，以便用相同路径恢复写回。")
-                }
-                prefs.profiles.removeAll { $0.id == profile.id }
-                try credentials.updateMount(nil, id: profile.id) { try prefs.save() }
-                recent[profile.id] = nil
+                try removeMount(profile, prefs, clearCache: request.action == .removeMountAndClearCache)
             }
             return AgentReply(status: status())
         } catch {
@@ -208,6 +207,52 @@ private final class Supervisor {
             throw DesktopError.message("挂载配置不存在。")
         }
         return profile
+    }
+
+    private func removeMount(_ profile: MountProfile, _ prefs: Preferences, clearCache: Bool) throws {
+        let cache = profile.cacheURL
+        let guardCache = "此挂载仍有本机缓存。请选择「清除缓存并移除」，或保留配置以恢复写回。"
+        if !clearCache, try cacheExists(cache) { throw DesktopError.message(guardCache) }
+        try unmount(profile, prefs, discardingWrites: clearCache)
+        guard !hasMount(at: profile.mountURL, includingDescendants: true) else {
+            throw DesktopError.message("挂载点仍被占用，请推出后重试。")
+        }
+
+        var updated = prefs
+        updated.profiles.removeAll { $0.id == profile.id }
+        var stagedCache: URL?
+        try credentials.updateMount(nil, id: profile.id) {
+            if try cacheExists(cache) {
+                guard clearCache else { throw DesktopError.message(guardCache) }
+                try Locations.makePrivate(Locations.cache)
+                try Locations.makePrivate(cache)
+                guard !hasMount(at: cache, includingDescendants: true) else {
+                    throw DesktopError.message("缓存目录正在作为挂载点使用，请卸载后重试。")
+                }
+                let staged = Locations.cache.appendingPathComponent(".removing-\(UUID().uuidString)", isDirectory: true)
+                try files.moveItem(at: cache, to: staged)
+                stagedCache = staged
+            }
+            do { try updated.save() }
+            catch {
+                if let stagedCache { try files.moveItem(at: stagedCache, to: cache) }
+                throw error
+            }
+        }
+        recent[profile.id] = nil
+        if let stagedCache {
+            do { try files.removeItem(at: stagedCache) }
+            catch {
+                throw DesktopError.message("挂载配置已移除。部分缓存清理失败，剩余位置为 \(stagedCache.path)。")
+            }
+        }
+    }
+
+    private func cacheExists(_ url: URL) throws -> Bool {
+        var info = stat()
+        if lstat(url.path, &info) == 0 { return true }
+        if errno == ENOENT { return false }
+        throw DesktopError.message("无法检查本机缓存。")
     }
 
     private func saveMount(_ request: AgentRequest, _ prefs: Preferences) throws {
@@ -493,10 +538,8 @@ private final class Supervisor {
         guard listed.status == 0 else {
             throw DesktopError.message("WebDAV 连接失败。请检查账号、权限及目录。")
         }
-        for directory in [Locations.sockets, profile.mountURL, profile.cacheURL] { try Locations.makePrivate(directory) }
-        guard try files.contentsOfDirectory(atPath: profile.mountURL.path).isEmpty else {
-            throw DesktopError.message("挂载点中已有本地文件。")
-        }
+        try prepareMountPoint(profile.mountURL)
+        for directory in [Locations.sockets, profile.cacheURL] { try Locations.makePrivate(directory) }
         if files.fileExists(atPath: profile.socketURL.path) { try files.removeItem(at: profile.socketURL) }
         var args = [
             "nfsmount", remote, profile.mountURL.path, "--config", "/dev/null",
@@ -517,6 +560,26 @@ private final class Supervisor {
             throw DesktopError.message("rclone 未能建立 NFS 挂载。请查看挂载日志。")
         }
         recent[profile.id] = MountStatus("已挂载", mounted: true)
+    }
+
+    private func prepareMountPoint(_ directory: URL) throws {
+        guard !hasMount(at: directory) else { throw DesktopError.message("挂载点仍被占用，请推出后重试。") }
+        for path in [Locations.mounts, directory.deletingLastPathComponent(), directory] {
+            try Locations.makePrivate(path)
+        }
+        let entries = try files.contentsOfDirectory(atPath: directory.path)
+        guard entries.allSatisfy({ $0 == ".DS_Store" }) else {
+            throw DesktopError.message("挂载点中已有本地文件。请在 Finder 中将文件移出该目录后重试。")
+        }
+        if !entries.isEmpty {
+            let metadata = directory.appendingPathComponent(".DS_Store")
+            let attributes = try files.attributesOfItem(atPath: metadata.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular,
+                  (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid() else {
+                throw DesktopError.message("挂载点中的 .DS_Store 无法安全清理。请在 Finder 中检查该目录。")
+            }
+            try files.removeItem(at: metadata)
+        }
     }
 
     private func cacheStatus(_ profile: MountProfile, _ prefs: Preferences) -> MountStatus {
@@ -548,11 +611,17 @@ private final class Supervisor {
         }
     }
 
-    private func unmount(_ profile: MountProfile, _ prefs: Preferences) throws {
+    private func unmount(_ profile: MountProfile, _ prefs: Preferences, discardingWrites: Bool = false) throws {
         if nfsMounted(profile.mountURL) {
-            try checkIdle(profile, prefs)
+            if discardingWrites {
+                guard workers[profile.id]?.isRunning == true else {
+                    throw DesktopError.message("请先在 Finder 中推出此挂载，再清除缓存。")
+                }
+            } else {
+                try checkIdle(profile, prefs)
+            }
             let result = try run("/sbin/umount", [profile.mountURL.path])
-            guard result.status == 0 else {
+            guard result.status == 0, !nfsMounted(profile.mountURL) else {
                 throw DesktopError.message("「\(profile.name)」正在被使用。关闭相关 Finder 窗口与文件后重试。")
             }
         }
@@ -581,8 +650,12 @@ private final class Supervisor {
         guard let prefs = try? Preferences.load() else { return AgentStatus(message: "无法读取设置。") }
         let online = healthy((try? ServerConfig(directory: prefs.dataURL))?.baseURL)
         let mode = online ? (server?.isRunning == true ? "后台运行中" : "已连接 · 外部实例") : "离线"
-        return AgentStatus(mode: mode, message: lastFailure,
-                           mounts: Dictionary(uniqueKeysWithValues: prefs.profiles.map { ($0.id, cacheStatus($0, prefs)) }))
+        let mounts = prefs.profiles.map { profile in
+            var info = cacheStatus(profile, prefs)
+            info.hasCache = try? cacheExists(profile.cacheURL)
+            return (profile.id, info)
+        }
+        return AgentStatus(mode: mode, message: lastFailure, mounts: Dictionary(uniqueKeysWithValues: mounts))
     }
 }
 

@@ -174,11 +174,22 @@ struct MountScreen: View {
             }
         }
         .sheet(item: $edit) { profile in MountSheet(model: model, initialPath: profile.remotePath, existing: profile) }
-        .confirmationDialog("移除挂载配置？", isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } })) {
-            Button("移除配置", role: .destructive) {
-                if let removal { act(.removeMount, removal) }
+        .confirmationDialog("移除挂载配置？",
+                            isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } }),
+                            titleVisibility: .visible, presenting: removal) { profile in
+            if model.status.mounts[profile.id]?.hasCache == true {
+                Button("清除缓存并移除", role: .destructive) { act(.removeMountAndClearCache, profile) }
+            } else {
+                Button("移除配置", role: .destructive) { act(.removeMount, profile) }
             }
-        } message: { Text("将移除「\(removal?.name ?? "")」在这个 App 中的挂载设置。") }
+            Button("取消", role: .cancel) {}
+        } message: { profile in
+            if model.status.mounts[profile.id]?.hasCache == true {
+                Text("这会卸载「\(profile.name)」，并删除本机缓存和挂载配置。尚未上传的文件将丢失。")
+            } else {
+                Text("将移除「\(profile.name)」在这个 App 中的挂载设置。")
+            }
+        }
     }
 
     private func row(_ profile: MountProfile) -> some View {
