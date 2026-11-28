@@ -1,0 +1,301 @@
+import AppKit
+import DesktopCore
+import SwiftUI
+
+// The property wrapper is available with the Command Line Tools SDK as well as Xcode.
+typealias ViewState<Value> = State<Value>
+
+enum DesktopPage: String, CaseIterable, Identifiable {
+    case files = "文件", storages = "存储", mounts = "挂载", overview = "服务总览", web = "高级管理"
+    var id: Self { self }
+    var icon: String {
+        switch self {
+        case .files: return "folder"
+        case .storages: return "externaldrive"
+        case .mounts: return "network"
+        case .overview: return "waveform.path.ecg"
+        case .web: return "gearshape.2"
+        }
+    }
+}
+
+@main
+struct OpenListMac: App {
+    @StateObject private var model = AppModel()
+
+    var body: some Scene {
+        Window("OpenList Mac", id: "main") {
+            DesktopWindow(model: model)
+        }
+        .defaultSize(width: 1080, height: 710)
+        .windowResizability(.contentMinSize)
+        .commands {
+            CommandGroup(after: .appSettings) {
+                Button("刷新文件列表") { model.loadFiles(force: true) }.keyboardShortcut("r")
+                Button("连接 OpenList…") { model.showLogin = true }
+            }
+        }
+
+        MenuBarExtra {
+            DesktopMenu(model: model)
+        } label: {
+            Label("OpenList Mac", systemImage: model.available ? "externaldrive.fill.badge.checkmark" : "externaldrive")
+        }
+
+        Settings {
+            DesktopSettings(model: model).padding(20)
+        }
+    }
+}
+
+struct DesktopMenu: View {
+    @ObservedObject var model: AppModel
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
+
+    var body: some View {
+        Text(model.status.mode)
+        Button("打开 OpenList Mac") {
+            openWindow(id: "main")
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        Button("启动服务") { Task { await model.command(.init(.start)) } }.disabled(model.available || model.acting)
+        Button("停止服务") { Task { await model.command(.init(.stop)) } }
+            .disabled(model.status.mode != "后台运行中" || model.acting)
+        if !model.preferences.profiles.isEmpty {
+            Menu("Finder 挂载") {
+                ForEach(model.preferences.profiles) { profile in
+                    Button(profile.name) { NSWorkspace.shared.open(profile.mountURL) }
+                        .disabled(model.status.mounts[profile.id]?.mounted != true)
+                }
+            }
+        }
+        Divider()
+        Button("设置…") { openSettings(); NSApp.activate(ignoringOtherApps: true) }
+        Button("退出 OpenList Mac") { NSApp.terminate(nil) }.keyboardShortcut("q")
+    }
+}
+
+struct DesktopWindow: View {
+    @ObservedObject var model: AppModel
+    @ViewState private var page: DesktopPage?
+    @ViewState private var initialPageSet = false
+    @ViewState private var mountDraft: MountDraft?
+
+    var body: some View {
+        NavigationSplitView {
+            VStack(spacing: 0) {
+                List(selection: $page) {
+                    Section("OpenList") {
+                        ForEach(DesktopPage.allCases) { tab in
+                            Label(tab.rawValue, systemImage: tab.icon).tag(tab)
+                        }
+                    }
+                    if !model.preferences.profiles.isEmpty {
+                        Section("Finder 位置") {
+                            ForEach(model.preferences.profiles) { profile in
+                                Button {
+                                    if model.status.mounts[profile.id]?.mounted == true {
+                                        NSWorkspace.shared.open(profile.mountURL)
+                                    } else { page = .mounts }
+                                } label: {
+                                    Label(profile.name, systemImage: "externaldrive.connected.to.line.below")
+                                        .lineLimit(1)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+                .listStyle(.sidebar)
+                Divider()
+                HStack(spacing: 8) {
+                    Circle().fill(model.available ? .green : .secondary.opacity(0.45)).frame(width: 7, height: 7)
+                    Text(model.status.mode).font(.caption.weight(.medium)).lineLimit(1)
+                    Spacer()
+                    if let account = model.account {
+                        Menu {
+                            Button("退出登录", action: model.signOut)
+                        } label: {
+                            Image(systemName: "person.crop.circle").help(account.username)
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .accessibilityLabel(account.username)
+                    } else {
+                        Button("登录") { model.showLogin = true }.buttonStyle(.borderless)
+                            .disabled(!model.available)
+                    }
+                }
+                .padding(.horizontal, 16).padding(.vertical, 12)
+            }
+            .navigationSplitViewColumnWidth(min: 175, ideal: 205, max: 230)
+        } detail: {
+            switch page ?? .files {
+            case .files:
+                FileBrowser(model: model) { path in
+                    mountDraft = MountDraft(path: path)
+                } service: { page = .overview }
+            case .storages:
+                StorageScreen(model: model, browse: { path in
+                    model.go(path); page = .files
+                }, mount: { mountDraft = MountDraft(path: $0) }, web: { route in
+                    model.webRoute = route; page = .web
+                })
+            case .mounts:
+                MountScreen(model: model) { mountDraft = MountDraft(path: model.path) }
+            case .overview:
+                OverviewScreen(model: model) { page = .mounts }
+            case .web:
+                WebScreen(model: model)
+            }
+        }
+        .frame(minWidth: 790, minHeight: 500)
+        .task {
+            guard !initialPageSet else { return }
+            page = model.preferences.overviewFirst ? .overview : .files
+            initialPageSet = true
+        }
+        .sheet(isPresented: $model.showLogin) { LoginSheet(model: model) }
+        .sheet(item: $mountDraft) { draft in MountSheet(model: model, initialPath: draft.path) }
+        .alert("OpenList Mac", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
+            Button("好") { model.error = nil }
+        } message: {
+            Text(model.error ?? "")
+        }
+    }
+}
+
+struct MountDraft: Identifiable {
+    let id = UUID()
+    let path: String
+}
+
+struct PageHeading<Trailing: View>: View {
+    let title: String
+    var detail: String? = nil
+    @ViewBuilder var trailing: () -> Trailing
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.system(size: 26, weight: .semibold)).lineLimit(1)
+                if let detail { Text(detail).font(.subheadline).foregroundStyle(.secondary).lineLimit(1) }
+            }
+            Spacer()
+            trailing()
+        }
+        .padding(.horizontal, 24).padding(.vertical, 18)
+    }
+}
+
+struct Surface<Content: View>: View {
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        content()
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+            .overlay {
+                RoundedRectangle(cornerRadius: 12).strokeBorder(.primary.opacity(0.08))
+                    .allowsHitTesting(false)
+            }
+    }
+}
+
+struct LoginSheet: View {
+    @ObservedObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @ViewState private var username = ""
+    @ViewState private var password = ""
+    @ViewState private var otp = ""
+    @ViewState private var remember = true
+    @ViewState private var busy = false
+    @ViewState private var error: String?
+    @ViewState private var showOTP = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Label("登录 OpenList", systemImage: "person.crop.circle.badge.checkmark")
+                .font(.title2.weight(.semibold))
+            Text(model.baseURL?.absoluteString ?? "").font(.callout).foregroundStyle(.secondary)
+            Form {
+                TextField("用户名", text: $username)
+                SecureField("密码", text: $password)
+                if showOTP { TextField("双因素验证码", text: $otp) }
+                Toggle("在钥匙串中保留登录", isOn: $remember)
+            }
+            if let error { Text(error).foregroundStyle(.red).font(.callout) }
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("登录") {
+                    busy = true
+                    error = nil
+                    Task {
+                        defer { busy = false }
+                        do { try await model.login(username, password, otp, remember: remember) }
+                        catch {
+                            if (error as? APIError)?.code == 402 { showOTP = true }
+                            self.error = error.localizedDescription
+                        }
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(busy || username.isEmpty || password.isEmpty)
+            }
+        }
+        .padding(24).frame(width: 390)
+    }
+}
+
+struct DesktopSettings: View {
+    @ObservedObject var model: AppModel
+    @ViewState private var draft = Preferences()
+
+    var body: some View {
+        Form {
+            Section("使用习惯") {
+                Picker("打开时显示", selection: $draft.overviewFirst) {
+                    Text("文件").tag(false)
+                    Text("服务总览").tag(true)
+                }
+                Toggle("打开 App 时启动 OpenList", isOn: $draft.startOnOpen)
+                Toggle("登录 macOS 时在后台启动 OpenList", isOn: $draft.startOnLogin)
+            }
+            Section("本机安装") {
+                pathPicker("OpenList", value: $draft.openlist, detected: draft.openlistPath, directory: false)
+                pathPicker("rclone", value: $draft.rclone, detected: draft.rclonePath, directory: false)
+                pathPicker("数据目录", value: $draft.dataDirectory, detected: draft.dataURL.path, directory: true)
+            }
+            if draft.openlistPath.isEmpty || draft.rclonePath.isEmpty {
+                Section("Homebrew 安装") {
+                    Text("brew install openlist rclone").font(.system(.body, design: .monospaced))
+                        .textSelection(.enabled)
+                }
+            }
+            HStack {
+                Spacer()
+                Button("保存设置") { Task { await model.save(draft) } }
+                    .keyboardShortcut(.defaultAction).disabled(draft == model.preferences || model.acting)
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 545, height: 370)
+        .onAppear { draft = model.preferences }
+    }
+
+    private func pathPicker(_ title: String, value: Binding<String>, detected: String, directory: Bool) -> some View {
+        HStack {
+            TextField(title, text: value, prompt: Text(detected.isEmpty ? "尚未找到" : detected))
+            Button("选择…") {
+                let panel = NSOpenPanel()
+                panel.canChooseFiles = !directory
+                panel.canChooseDirectories = directory
+                panel.showsHiddenFiles = true
+                if panel.runModal() == .OK, let url = panel.url { value.wrappedValue = url.path }
+            }
+        }
+    }
+}

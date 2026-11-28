@@ -1,0 +1,508 @@
+import AppKit
+import Darwin
+import DesktopCore
+import Foundation
+import ServiceManagement
+
+private final class AgentCall {
+    private let lock = NSLock()
+    private var completion: ((Result<AgentReply, Error>) -> Void)?
+    private let connection: NSXPCConnection
+
+    init(service: String, _ completion: @escaping (Result<AgentReply, Error>) -> Void) {
+        connection = NSXPCConnection(machServiceName: service)
+        self.completion = completion
+    }
+
+    func send(_ data: Data, timeout: Double) {
+        connection.remoteObjectInterface = NSXPCInterface(with: DesktopService.self)
+        connection.invalidationHandler = { [self] in
+            finish(.failure(DesktopError.message("后台助手暂不可用。")))
+        }
+        connection.resume()
+        let proxy = connection.remoteObjectProxyWithErrorHandler { [self] _ in
+            finish(.failure(DesktopError.message("无法连接后台助手。")))
+        }
+        guard let service = proxy as? DesktopService else {
+            finish(.failure(DesktopError.message("无法连接后台助手。")))
+            return
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
+            self?.finish(.failure(DesktopError.message("后台助手仍在处理。请稍后刷新状态。")))
+        }
+        service.perform(data) { [self] result in
+            finish(Result { try JSONDecoder().decode(AgentReply.self, from: result) })
+        }
+    }
+
+    private func finish(_ result: Result<AgentReply, Error>) {
+        lock.lock()
+        let callback = completion
+        completion = nil
+        lock.unlock()
+        guard let callback else { return }
+        connection.invalidate()
+        callback(result)
+    }
+
+    static func perform(_ request: AgentRequest, timeout: Double,
+                        service: String = Locations.service) async throws -> AgentReply {
+        let data = try JSONEncoder().encode(request)
+        return try await withCheckedThrowingContinuation { continuation in
+            AgentCall(service: service) { result in continuation.resume(with: result) }.send(data, timeout: timeout)
+        }
+    }
+}
+
+struct Transfer: Identifiable {
+    let id = UUID()
+    let name: String
+    let action: String
+    var fraction: Double?
+    var status = "进行中"
+}
+
+@MainActor
+final class AppModel: ObservableObject {
+    @Published private(set) var preferences = Preferences()
+    @Published private(set) var serverFields = ServerFields()
+    @Published private(set) var baseURL: URL?
+    @Published private(set) var status = AgentStatus()
+    @Published private(set) var helperEnabled = false
+    @Published private(set) var helperApproval = false
+    @Published private(set) var account: Account?
+    @Published private(set) var path = "/"
+    @Published private(set) var items: [CloudItem] = []
+    @Published private(set) var storages: [Storage] = []
+    @Published private(set) var transferring: [Transfer] = []
+    @Published private(set) var loadingFiles = false
+    @Published private(set) var loadingStorages = false
+    @Published private(set) var acting = false
+    @Published var error: String?
+    @Published var fileError: String?
+    @Published var storageError: String?
+    @Published var webRoute = "@manage"
+    @Published var showLogin = false
+    private var token = ""
+    private var fileTask: Task<Void, Never>?
+    private var storageTask: Task<Void, Never>?
+    private let background = SMAppService.agent(plistName: Locations.plist)
+
+    var api: OpenListAPI? { baseURL.map { OpenListAPI(base: $0, token: token) } }
+    var available: Bool { status.mode != "离线" }
+
+    func canWrite(_ path: String) -> Bool {
+        account != nil && (try? CloudPath.parts(path)) != nil
+    }
+
+    private func requireWrite(_ path: String) throws {
+        guard account != nil else { throw DesktopError.message("请先登录 OpenList。") }
+        _ = try CloudPath.parts(path)
+    }
+
+    init() {
+        Secrets.disableSystemPrompts()
+        reloadPreferences()
+        Task { [weak self] in
+            await self?.launch()
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(3))
+                await self?.poll()
+            }
+        }
+    }
+
+    private var tokenKey: String { "session-" + (baseURL?.absoluteString ?? "") }
+
+    private func reloadPreferences() {
+        do {
+            preferences = try Preferences.load()
+            let config = try ServerConfig(directory: preferences.dataURL)
+            let changed = baseURL != config.baseURL
+            if changed {
+                fileTask?.cancel()
+                storageTask?.cancel()
+                account = nil
+                items = []
+                storages = []
+                path = "/"
+                token = ""
+            }
+            baseURL = config.baseURL
+            serverFields = config.fields
+            if changed { token = Secrets.read(tokenKey) ?? "" }
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func updateHelper() {
+        helperEnabled = background.status == .enabled
+        helperApproval = background.status == .requiresApproval
+    }
+
+    func openBackgroundSettings() {
+        SMAppService.openSystemSettingsLoginItems()
+    }
+
+    private func launch() async {
+        if !previousHelpers.isEmpty {
+            acting = true
+            do { try await upgradeHelper() }
+            catch { self.error = error.localizedDescription }
+            acting = false
+        }
+        updateHelper()
+        if helperEnabled, preferences.startOnOpen, preferences.managed {
+            await command(.init(.opened))
+        }
+        await poll()
+    }
+
+    private var previousHelpers: [(name: String, service: SMAppService)] {
+        Locations.previousServices.compactMap { name in
+            let service = SMAppService.agent(plistName: name + ".plist")
+            guard service.status == .enabled || service.status == .requiresApproval else { return nil }
+            return (name, service)
+        }
+    }
+
+    private func upgradeHelper() async throws {
+        var mounted = Set<UUID>()
+        var managedServerWasRunning = false
+        var previousUnavailable = false
+        for previous in previousHelpers {
+            if let current = try? await AgentCall.perform(.init(.status), timeout: 5, service: previous.name).status {
+                mounted.formUnion(current.mounts.filter { $0.value.mounted }.keys)
+                managedServerWasRunning = managedServerWasRunning || current.mode == "后台运行中"
+                try await requireAgentSuccess(.init(.stop), service: previous.name)
+            } else {
+                guard try !helperIsRunning(previous.name) else {
+                    throw DesktopError.message("旧版后台助手还在运行，暂时无法确认文件已写回。请稍后重试。")
+                }
+                previousUnavailable = true
+            }
+            try await previous.service.unregister()
+        }
+        updateHelper()
+        if !helperEnabled { try background.register() }
+        updateHelper()
+        if helperApproval { throw DesktopError.message("请在系统设置中重新启用 OpenList Mac 后台项目。") }
+        if managedServerWasRunning || (previousUnavailable && preferences.managed && preferences.startOnOpen) {
+            try await requireAgentSuccess(.init(.start))
+        }
+        var firstFailure: Error?
+        for profile in preferences.profiles where mounted.contains(profile.id) {
+            do { try await requireAgentSuccess(.init(.mount, profile: profile)) }
+            catch { if firstFailure == nil { firstFailure = error } }
+        }
+        if let firstFailure { throw firstFailure }
+    }
+
+    private func helperIsRunning(_ name: String) throws -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        process.arguments = ["print", "gui/\(getuid())/" + name]
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        let description = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        process.waitUntilExit()
+        return description.split(separator: "\n").contains {
+            $0.trimmingCharacters(in: .whitespaces).hasPrefix("pid = ")
+        }
+    }
+
+    private func requireAgentSuccess(_ request: AgentRequest, service: String = Locations.service) async throws {
+        let reply = try await AgentCall.perform(request, timeout: 90, service: service)
+        if let message = reply.error { throw DesktopError.message(message) }
+    }
+
+    private func poll() async {
+        guard !acting else { return }
+        let wasAvailable = available
+        updateHelper()
+        if helperEnabled, let reply = try? await AgentCall.perform(.init(.status), timeout: 5) {
+            status = reply.status
+            if let updated = try? Preferences.load(), updated != preferences { reloadPreferences() }
+        } else {
+            let online = await api?.ping() ?? false
+            status = AgentStatus(mode: online ? "已连接 · 外部实例" : "离线")
+        }
+        if available, !wasAvailable {
+            await restoreAccount()
+            loadFiles()
+        }
+    }
+
+    func command(_ request: AgentRequest) async {
+        guard !acting else { return }
+        acting = true
+        defer { acting = false }
+        do {
+            if !previousHelpers.isEmpty { try await upgradeHelper() }
+            updateHelper()
+            if !helperEnabled {
+                if helperApproval {
+                    SMAppService.openSystemSettingsLoginItems()
+                    throw DesktopError.message("请在系统设置中启用 OpenList Mac 后台项目。")
+                }
+                try background.register()
+                updateHelper()
+                if helperApproval {
+                    SMAppService.openSystemSettingsLoginItems()
+                    throw DesktopError.message("请在系统设置中启用 OpenList Mac 后台项目。")
+                }
+            }
+            let reply = try await AgentCall.perform(request, timeout: 90)
+            let wasAvailable = available
+            let oldURL = baseURL
+            status = reply.status
+            reloadPreferences()
+            if available, !wasAvailable || oldURL != baseURL {
+                await restoreAccount()
+                loadFiles()
+            }
+            if let message = reply.error { throw DesktopError.message(message) }
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func save(_ updated: Preferences) async {
+        updateHelper()
+        if helperEnabled {
+            await command(.init(.savePreferences, preferences: updated))
+        } else {
+            do {
+                for path in [updated.openlist, updated.rclone] where !path.isEmpty {
+                    guard path.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: path) else {
+                        throw DesktopError.message("请指定可执行文件的绝对路径。")
+                    }
+                }
+                guard updated.dataDirectory.isEmpty || updated.dataDirectory.hasPrefix("/") else {
+                    throw DesktopError.message("请指定数据目录的绝对路径。")
+                }
+                try updated.save()
+                reloadPreferences()
+                status = AgentStatus()
+                await poll()
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    private func restoreAccount() async {
+        guard !token.isEmpty, let api else { return }
+        do {
+            account = try await api.value("me", as: Account.self)
+        } catch { checkSession(error) }
+    }
+
+    private func checkSession(_ error: Error) {
+        if let code = (error as? APIError)?.code, code == 401 {
+            clearSession()
+        }
+    }
+
+    private func clearSession() {
+        Secrets.remove(tokenKey)
+        token = ""
+        account = nil
+        storages = []
+    }
+
+    func signOut() {
+        clearSession()
+        go("/")
+    }
+
+    func login(_ username: String, _ password: String, _ otp: String, remember: Bool) async throws {
+        guard let api = api else { throw DesktopError.message("OpenList 地址不可用。") }
+        let authenticated = try await api.login(username: username, password: password, otp: otp)
+        let user = try await OpenListAPI(base: api.base, token: authenticated).value("me", as: Account.self)
+        if remember { try Secrets.save(authenticated, key: tokenKey) }
+        else { Secrets.remove(tokenKey) }
+        token = authenticated
+        account = user
+        showLogin = false
+        go("/")
+        loadStorages()
+    }
+
+    func go(_ directory: String) {
+        guard (try? CloudPath.parts(directory)) != nil else { return }
+        if path != directory {
+            path = directory
+            items = []
+        }
+        loadFiles()
+    }
+
+    func loadFiles(force: Bool = false) {
+        fileTask?.cancel()
+        guard let api else { return }
+        let directory = path
+        fileError = nil
+        loadingFiles = true
+        fileTask = Task {
+            defer { if !Task.isCancelled { loadingFiles = false } }
+            do {
+                let target = try await api.list(directory, force: force)
+                if !Task.isCancelled { items = target }
+            } catch {
+                if !Task.isCancelled {
+                    checkSession(error)
+                    fileError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func loadStorages() {
+        storageTask?.cancel()
+        guard let api, account?.admin == true else { return }
+        loadingStorages = true
+        storageError = nil
+        storageTask = Task {
+            defer { if !Task.isCancelled { loadingStorages = false } }
+            do {
+                let records = try await api.storages()
+                if !Task.isCancelled { storages = records }
+            } catch {
+                if !Task.isCancelled {
+                    checkSession(error)
+                    storageError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func editFiles(_ operation: FileOperation, names: [String], input: String) async {
+        guard let api else { return }
+        let source = path
+        do {
+            switch operation {
+            case .create:
+                let newPath = try CloudPath.child(input, of: source)
+                try requireWrite(newPath)
+                try await api.mutate("fs/mkdir", ["path": .string(newPath)])
+            case .rename:
+                guard let name = names.first else { return }
+                let target = try CloudPath.child(name, of: source)
+                try requireWrite(target)
+                try requireWrite(CloudPath.child(input, of: source))
+                try await api.mutate("fs/rename", ["path": .string(target), "name": .string(input), "overwrite": .bool(false)])
+            case .delete:
+                for name in names { try requireWrite(CloudPath.child(name, of: source)) }
+                try await api.mutate("fs/remove", ["dir": .string(source), "names": .array(names.map(JSONValue.string))])
+            case .move, .copy:
+                let parts = try CloudPath.parts(input)
+                let destination = "/" + parts.joined(separator: "/")
+                for name in names {
+                    if operation == .move { try requireWrite(CloudPath.child(name, of: source)) }
+                    try requireWrite(CloudPath.child(name, of: destination))
+                }
+                try await api.mutate(operation == .move ? "fs/move" : "fs/copy", [
+                    "src_dir": .string(source), "dst_dir": .string(destination),
+                    "names": .array(names.map(JSONValue.string)), "skip_existing": .bool(true)
+                ])
+            }
+            loadFiles(force: true)
+        } catch {
+            checkSession(error)
+            self.error = error.localizedDescription
+        }
+    }
+
+    func upload(_ files: [URL]) async {
+        guard let api else { return }
+        let target = path
+        for file in files {
+            guard (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+            let transfer = beginTransfer(file.lastPathComponent, action: "上传")
+            let scoped = file.startAccessingSecurityScopedResource()
+            defer { if scoped { file.stopAccessingSecurityScopedResource() } }
+            do {
+                try requireWrite(CloudPath.child(file.lastPathComponent, of: target))
+                try await api.upload(file, into: target, progress: progress(transfer))
+                finish(transfer, state: "已上传")
+            } catch {
+                checkSession(error)
+                finish(transfer, state: "失败")
+                self.error = error.localizedDescription
+            }
+        }
+        if path == target { loadFiles(force: true) }
+    }
+
+    func download(_ item: CloudItem, preview: Bool) async {
+        guard let api else { return }
+        let destination: URL
+        if preview {
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("openlist-preview-\(UUID().uuidString)")
+            do { try Locations.makePrivate(folder) }
+            catch { self.error = error.localizedDescription; return }
+            destination = folder.appendingPathComponent(item.name)
+        } else {
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = item.name
+            guard await panel.begin() == .OK, let url = panel.url else { return }
+            destination = url
+        }
+        let transfer = beginTransfer(item.name, action: preview ? "预览" : "下载")
+        do {
+            try await api.download(CloudPath.child(item.name, of: path), to: destination, progress: progress(transfer))
+            finish(transfer, state: "已下载")
+            if preview { PreviewPanel.shared.show(destination) }
+        } catch {
+            checkSession(error)
+            finish(transfer, state: "失败")
+            self.error = error.localizedDescription
+            if preview { try? FileManager.default.removeItem(at: destination.deletingLastPathComponent()) }
+        }
+    }
+
+    private func beginTransfer(_ name: String, action: String) -> UUID {
+        let transfer = Transfer(name: name, action: action)
+        transferring.insert(transfer, at: 0)
+        if transferring.count > 40, let last = transferring.lastIndex(where: { $0.status != "进行中" }) {
+            transferring.remove(at: last)
+        }
+        return transfer.id
+    }
+
+    private func progress(_ id: UUID) -> UploadProgress {
+        UploadProgress { [weak self] fraction in
+            Task { @MainActor [weak self] in
+                if let self, let index = self.transferring.firstIndex(where: { $0.id == id }), self.transferring[index].status == "进行中" {
+                    self.transferring[index].fraction = fraction
+                }
+            }
+        }
+    }
+
+    private func finish(_ id: UUID, state: String) {
+        guard let index = transferring.firstIndex(where: { $0.id == id }) else { return }
+        transferring[index].status = state
+        transferring[index].fraction = nil
+    }
+
+    func changeStorage(_ storage: Storage, action: String) async {
+        guard let api else { return }
+        do {
+            try await api.mutate("admin/storage/" + action, query: [.init(name: "id", value: String(storage.id))])
+            loadStorages()
+            loadFiles(force: true)
+        } catch {
+            checkSession(error)
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+enum FileOperation: String {
+    case create = "新建文件夹"
+    case rename = "重命名"
+    case move = "移动"
+    case copy = "复制"
+    case delete = "删除"
+}

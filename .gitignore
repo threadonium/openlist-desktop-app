@@ -1,0 +1,11 @@
+.build/
+.swiftpm/
+dist/
+.DS_Store
+.env
+.env.*
+.openlist/
+.rclone.conf
+rclone.conf
+*.xcuserstate
+xcuserdata/

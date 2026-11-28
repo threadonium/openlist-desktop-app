@@ -1,0 +1,8 @@
+#!/bin/sh
+
+[ "$(git symbolic-ref --quiet --short HEAD)" = main ] || exit 0
+
+if ! GIT_TERMINAL_PROMPT=0 git push origin refs/heads/main:refs/heads/main; then
+    printf '%s\n' '提交已保存在本地，GitHub 同步失败。处理上面的错误后，请运行 git push origin main。' >&2
+    exit 1
+fi
