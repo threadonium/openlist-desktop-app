@@ -1,6 +1,5 @@
 import Darwin
 import Foundation
-import Security
 
 public enum DesktopError: LocalizedError {
     case message(String)
@@ -221,45 +220,6 @@ public struct ServerConfig {
         object["scheme"] = service
         object["log"] = log
         return try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
-    }
-}
-
-public enum Secrets {
-    private static let service = "local.openlist.mac.mounts"
-
-    public static func disableSystemPrompts() {
-        SecKeychainSetUserInteractionAllowed(false)
-    }
-
-    public static func save(_ value: String, key: String) throws {
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-                                    kSecAttrService as String: service,
-                                    kSecAttrAccount as String: key]
-        let data = Data(value.utf8)
-        var result = SecItemUpdate(query as CFDictionary, [kSecValueData: data] as CFDictionary)
-        if result == errSecItemNotFound {
-            result = SecItemAdd(query.merging([kSecValueData as String: data]) { _, value in value } as CFDictionary, nil)
-        }
-        guard result == errSecSuccess else { throw DesktopError.message("钥匙串保存失败（\(result)）。") }
-    }
-
-    public static func read(_ key: String, previous: Bool = false) -> String? {
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-                                    kSecAttrService as String: previous ? "local.openlist.mac" : service,
-                                    kSecAttrAccount as String: key, kSecReturnData as String: true]
-        var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
-    }
-
-    @discardableResult
-    public static func remove(_ key: String) -> Bool {
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-                                    kSecAttrService as String: service,
-                                    kSecAttrAccount as String: key]
-        let result = SecItemDelete(query as CFDictionary)
-        return result == errSecSuccess || result == errSecItemNotFound
     }
 }
 

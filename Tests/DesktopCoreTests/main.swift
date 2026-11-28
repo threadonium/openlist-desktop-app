@@ -52,4 +52,75 @@ expect(scheme?["cert_file"] as? String == "path", "Other scheme settings must be
 expect(scheme?["http_port"] as? Int == 5700, "The new port must be saved.")
 config.fields.httpsPort = 5700
 expectError({ _ = try config.data() }, "HTTP and HTTPS must use separate ports.")
-print("Passed mount defaults, path validation, URL encoding and server configuration checks.")
+
+let credentials = LocalCredentials(home: directory)
+let credentialDirectory = directory.appendingPathComponent("Credentials")
+let loginFile = credentialDirectory.appendingPathComponent("login.json")
+let login = ["token": "fixture-token"]
+let absent = try credentials.load([String: String].self, for: .login)
+expect(absent == nil && !FileManager.default.fileExists(atPath: credentialDirectory.path),
+       "Reading missing credentials must leave the directory absent.")
+try credentials.save(login, for: .login)
+let restoredLogin = try LocalCredentials(home: directory).load([String: String].self, for: .login)
+expect(restoredLogin == login, "Another client must read the saved login.")
+let folderMode = try FileManager.default.attributesOfItem(atPath: credentialDirectory.path)[.posixPermissions] as? NSNumber
+let loginMode = try FileManager.default.attributesOfItem(atPath: loginFile.path)[.posixPermissions] as? NSNumber
+expect(folderMode?.intValue == 0o700 && loginMode?.intValue == 0o600, "Credentials must have private POSIX modes.")
+
+let mountID = UUID()
+let mountFile = credentialDirectory.appendingPathComponent("mount-\(mountID.uuidString).json")
+let oldMount = MountCredential(username: "first", password: "fixture-password")
+let newMount = MountCredential(username: "second", password: "fixture-new-password")
+let configFailure = DesktopError.message("Simulated settings write failure.")
+expectError({ try credentials.updateMount(oldMount, id: mountID) { throw configFailure } },
+            "A failed new profile save must report its settings error.")
+expect(!FileManager.default.fileExists(atPath: mountFile.path), "A failed new profile must leave no credential.")
+try credentials.updateMount(oldMount, id: mountID) {}
+let oldHandle = try FileHandle(forReadingFrom: mountFile)
+defer { try? oldHandle.close() }
+try credentials.updateMount(newMount, id: mountID) {}
+let previousBytes = try oldHandle.readToEnd() ?? Data()
+let previousMount = try JSONDecoder().decode(MountCredential.self, from: previousBytes)
+expect(previousMount == oldMount, "A reader of the old file must see the complete previous record.")
+expectError({ try credentials.updateMount(oldMount, id: mountID) { throw configFailure } },
+            "A failed mount edit must report its settings error.")
+expectError({ try credentials.updateMount(nil, id: mountID) { throw configFailure } },
+            "A failed mount deletion must report its settings error.")
+let rolledBack = try credentials.load(MountCredential.self, for: .mount(mountID))
+expect(rolledBack == newMount, "Failed profile changes must restore the previous credential.")
+
+try Data("malformed fixture".utf8).write(to: mountFile)
+expectError({ _ = try credentials.load(MountCredential.self, for: .mount(mountID)) },
+            "Invalid credential data must produce an error.")
+try credentials.updateMount(newMount, id: mountID) {}
+let repaired = try credentials.load(MountCredential.self, for: .mount(mountID))
+expect(repaired == newMount, "Providing a password must replace a corrupt private record.")
+try credentials.updateMount(nil, id: mountID) {}
+try credentials.remove(.login)
+expect(!FileManager.default.fileExists(atPath: mountFile.path) && !FileManager.default.fileExists(atPath: loginFile.path),
+       "Deleting local credentials must remove their files.")
+
+try credentials.save(login, for: .login)
+try FileManager.default.setAttributes([.posixPermissions: 0o640], ofItemAtPath: loginFile.path)
+expectError({ _ = try credentials.load([String: String].self, for: .login) }, "Reject exposed credential files.")
+expectError({ try credentials.save(login, for: .login) }, "Reject replacement of exposed credential files.")
+expectError({ try credentials.remove(.login) }, "Reject deletion through an unsafe credential path.")
+try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: loginFile.path)
+try FileManager.default.setAttributes([.posixPermissions: 0o750], ofItemAtPath: credentialDirectory.path)
+expectError({ _ = try credentials.load([String: String].self, for: .login) }, "Reject exposed credential directories.")
+try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: credentialDirectory.path)
+
+let linkTarget = directory.appendingPathComponent("link-target.json")
+try FileManager.default.moveItem(at: loginFile, to: linkTarget)
+let targetBytes = try Data(contentsOf: linkTarget)
+try FileManager.default.createSymbolicLink(at: loginFile, withDestinationURL: linkTarget)
+expectError({ _ = try credentials.load([String: String].self, for: .login) }, "Reject symbolic links on read.")
+expectError({ try credentials.save(login, for: .login) }, "Reject symbolic links on write.")
+expectError({ try credentials.remove(.login) }, "Reject symbolic links on delete.")
+let unchangedTarget = try Data(contentsOf: linkTarget)
+expect(unchangedTarget == targetBytes, "A rejected symbolic link must leave its target intact.")
+let movedDirectory = directory.appendingPathComponent("credential-target")
+try FileManager.default.moveItem(at: credentialDirectory, to: movedDirectory)
+try FileManager.default.createSymbolicLink(at: credentialDirectory, withDestinationURL: movedDirectory)
+expectError({ try credentials.save(login, for: .login) }, "Reject a symbolic link to the credential directory.")
+print("Passed mount defaults, path validation, URL encoding, server configuration, and local credential checks.")

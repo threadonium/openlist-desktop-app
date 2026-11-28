@@ -10,7 +10,6 @@ enum QuitBehavior: String {
 }
 
 private struct SavedLogin: Codable {
-    static let key = "desktop-login"
     let server: URL
     let username: String
     let passwordHash: String?
@@ -107,6 +106,7 @@ final class AppModel: ObservableObject {
     private var restoringAccount = false
     private var fileTask: Task<Void, Never>?
     private var storageTask: Task<Void, Never>?
+    private let credentials = LocalCredentials()
     private let background = SMAppService.agent(plistName: Locations.plist)
     private let helperRegistrationKey = "backgroundHelperRegistration"
     private lazy var helperRegistrationID: String? = {
@@ -463,22 +463,30 @@ final class AppModel: ObservableObject {
     }
 
     private func updateRememberLogin(_ value: Bool, storing login: SavedLogin?) throws {
-        if value, let login {
-            let data = try JSONEncoder().encode(login)
-            try Secrets.save(String(decoding: data, as: UTF8.self), key: SavedLogin.key)
-        }
+        if value, let login { try credentials.save(login, for: .login) }
         UserDefaults.standard.set(value, forKey: "rememberLogin")
         rememberLogin = value
-        if !value, !Secrets.remove(SavedLogin.key) {
-            throw DesktopError.message("无法从钥匙串删除已保存的登录。")
+        if !value { try credentials.remove(.login) }
+    }
+
+    private func discardSavedLogin() {
+        do { try credentials.remove(.login) }
+        catch {
+            UserDefaults.standard.set(false, forKey: "rememberLogin")
+            rememberLogin = false
+            self.error = error.localizedDescription
         }
     }
 
     private func restoreAccount() async {
         guard !restoringAccount, let baseURL else { return }
         var restored = session
-        if restored == nil, rememberLogin, let saved = Secrets.read(SavedLogin.key) {
-            restored = try? JSONDecoder().decode(SavedLogin.self, from: Data(saved.utf8))
+        if restored == nil, rememberLogin {
+            do { restored = try credentials.load(SavedLogin.self, for: .login) }
+            catch {
+                self.error = error.localizedDescription
+                return
+            }
         }
         guard var login = restored, login.server == baseURL else { return }
         restoringAccount = true
@@ -501,7 +509,7 @@ final class AppModel: ObservableObject {
         } catch {
             guard webSession.id == revision else { return }
             if let code = (error as? APIError)?.code, code == 401 || code == 402 {
-                if rememberLogin { Secrets.remove(SavedLogin.key) }
+                if rememberLogin { discardSavedLogin() }
                 setSession(nil)
             }
             return
@@ -535,7 +543,7 @@ final class AppModel: ObservableObject {
     func signOut() {
         fileTask?.cancel()
         storageTask?.cancel()
-        if !Secrets.remove(SavedLogin.key) { setRememberLogin(false) }
+        discardSavedLogin()
         setSession(nil)
         items = []
         go("/")

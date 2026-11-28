@@ -264,7 +264,7 @@ struct MountSheet: View {
                 Button(existing == nil ? (readOnly ? "只读挂载" : "读写挂载") : "保存") { Task { await save() } }
                     .keyboardShortcut(.defaultAction)
                     .disabled(model.acting || name.isEmpty || path.isEmpty || username.isEmpty
-                              || (existing == nil && password.isEmpty))
+                              || (existing?.username != username && password.isEmpty))
             }
         }
         .padding(23).frame(width: 530)

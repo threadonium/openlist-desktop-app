@@ -117,6 +117,7 @@ private func arguments(of pid: Int32) -> [String] {
 }
 
 private final class Supervisor {
+    private let credentials = LocalCredentials()
     private var server: Process?
     private var workers: [UUID: Process] = [:]
     private var recent: [UUID: MountStatus] = [:]
@@ -193,8 +194,7 @@ private final class Supervisor {
                     throw DesktopError.message("此挂载仍有缓存。请保留此配置，以便用相同路径恢复写回。")
                 }
                 prefs.profiles.removeAll { $0.id == profile.id }
-                try prefs.save()
-                Secrets.remove(key(profile))
+                try credentials.updateMount(nil, id: profile.id) { try prefs.save() }
                 recent[profile.id] = nil
             }
             return AgentReply(status: status())
@@ -217,6 +217,9 @@ private final class Supervisor {
         let index = prefs.profiles.firstIndex { $0.id == profile.id }
         let previous = index.map { prefs.profiles[$0] }
         let password = request.password.flatMap { $0.isEmpty ? nil : $0 }
+        if previous == nil, password == nil {
+            throw DesktopError.message("请填写 WebDAV 密码。")
+        }
         if let previous {
             guard previous.remotePath == profile.remotePath else {
                 throw DesktopError.message("更换目录时，请新建挂载。")
@@ -231,8 +234,6 @@ private final class Supervisor {
             try unmount(previous, prefs)
             updatingMount = previous
         }
-        let oldPassword = password == nil ? nil : Secrets.read(key(profile))
-        var savedPassword = false
         var updated = prefs
         if let index { updated.profiles[index] = profile }
         else { updated.profiles.append(profile) }
@@ -241,15 +242,11 @@ private final class Supervisor {
                 throw DesktopError.message("此挂载有待写回文件。完成上传后再切换为只读。")
             }
             if let password {
-                try Secrets.save(password, key: key(profile))
-                savedPassword = true
-            }
-            try updated.save()
+                let credential = MountCredential(username: profile.username, password: password)
+                try credentials.updateMount(credential, id: profile.id) { try updated.save() }
+                if recent[profile.id]?.mounted != true { recent[profile.id] = nil }
+            } else { try updated.save() }
         } catch {
-            if savedPassword {
-                if let oldPassword { try? Secrets.save(oldPassword, key: key(profile)) }
-                else { Secrets.remove(key(profile)) }
-            }
             if let updatingMount { restoreMounts([updatingMount], prefs) }
             throw error
         }
@@ -448,8 +445,6 @@ private final class Supervisor {
         }
     }
 
-    private func key(_ profile: MountProfile) -> String { "mount-" + profile.id.uuidString }
-
     private func hasPendingCache(_ profile: MountProfile) -> Bool {
         let metadata = profile.cacheURL.appendingPathComponent("vfsMeta")
         guard let entries = files.enumerator(at: metadata, includingPropertiesForKeys: [.isRegularFileKey]) else { return false }
@@ -474,11 +469,13 @@ private final class Supervisor {
         guard let base = try ServerConfig(directory: prefs.dataURL).baseURL, healthy(base) else {
             throw DesktopError.message("请先启动 OpenList。")
         }
-        guard let password = Secrets.read(key(profile)) ?? Secrets.read(key(profile), previous: true),
-              !password.isEmpty else {
-            throw DesktopError.message("请在挂载设置中重新输入 WebDAV 密码。")
+        guard let credential = try credentials.load(MountCredential.self, for: .mount(profile.id)),
+              credential.username == profile.username, !credential.password.isEmpty else {
+            let message = "请在「挂载设置」补填一次 WebDAV 密码。"
+            recent[profile.id] = MountStatus(message)
+            throw DesktopError.message(message)
         }
-        let token = try run(prefs.rclonePath, ["obscure", "-"], input: Data((password + "\n").utf8))
+        let token = try run(prefs.rclonePath, ["obscure", "-"], input: Data((credential.password + "\n").utf8))
         guard token.status == 0, !token.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw DesktopError.message("rclone 无法读取 WebDAV 凭据。")
         }
@@ -625,7 +622,6 @@ private final class Service: NSObject, NSXPCListenerDelegate, DesktopService {
 }
 
 umask(0o077)
-Secrets.disableSystemPrompts()
 private let service = Service()
 let listener = NSXPCListener(machServiceName: Locations.service)
 listener.delegate = service
