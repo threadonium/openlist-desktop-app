@@ -1,0 +1,135 @@
+--- a/drivers/lanzou/help.go
++++ b/drivers/lanzou/help.go
+@@ -108 +108 @@
+-			} else if nextChar == '/' {
++			} else if nextChar == '/' && (i == 0 || data[i-1] != ':') {
+--- a/drivers/lanzou/util.go
++++ b/drivers/lanzou/util.go
+@@ -316 +316,15 @@
+-var findFileIDReg = regexp.MustCompile(`'/ajax(?:file|m)\.php\?file=(\d+)'`)
++var findFileIDReg = regexp.MustCompile(`'/ajax(?:files?|m)\.php\?file=(\d+)'`)
++
++// New password pages post to a dedicated provider host. Only accept the provider's
++// download endpoint so that the share password is not posted to an arbitrary URL.
++var passwordAjaxURLReg = regexp.MustCompile(`\burl\s*:\s*['"](https://apifile[0-9]*\.woozooo\.com/ajax(?:files?|m)\.php\?file=[0-9]+)['"]`)
++
++func passwordAjaxURL(shareURL, function string) (string, bool) {
++	if matches := findFileIDReg.FindStringSubmatch(function); len(matches) >= 2 {
++		return shareURL + matches[0][1:len(matches[0])-1], false
++	}
++	if matches := passwordAjaxURLReg.FindStringSubmatch(function); len(matches) >= 2 {
++		return matches[1], true
++	}
++	return "", false
++}
+@@ -320 +334 @@
+-	fnDomainReg   = regexp.MustCompile(`var\s+domain[12]\s*=\s*'([^']*(?:ajaxfile|ajaxm)\.php\?file=(\d+)[^']*)'`)
++	fnDomainReg   = regexp.MustCompile(`var\s+domain[12]\s*=\s*'([^']*(?:ajaxfiles?|ajaxm)\.php\?file=(\d+)[^']*)'`)
+@@ -445,2 +459,2 @@
+-		matches := findFileIDReg.FindStringSubmatch(sharePageData)
+-		if len(matches) < 2 {
++		ajaxURL, crossOrigin := passwordAjaxURL(d.ShareUrl, sharePageData)
++		if ajaxURL == "" {
+@@ -449 +462,0 @@
+-		ajaxUrl := d.ShareUrl + matches[0][1:len(matches[0])-1]
+@@ -451 +464,7 @@
+-		_, err = d.post(ajaxUrl, func(req *resty.Request) { req.SetFormData(param) }, &resp)
++		_, err = d.post(ajaxURL, func(req *resty.Request) {
++			req.SetFormData(param)
++			if crossOrigin {
++				req.Header.Del("Cookie")
++				req.SetHeader("Origin", d.ShareUrl).SetHeader("Referer", d.ShareUrl+"/"+shareID)
++			}
++		}, &resp)
+@@ -660,2 +679,2 @@
+-	res, _ := base.RestyClient.R().Head(downURL)
+-	if res == nil {
++	res, err := base.RestyClient.R().Head(downURL)
++	if err != nil || res == nil || res.StatusCode() != http.StatusOK {
+@@ -664,3 +683,6 @@
+-	time, _ := http.ParseTime(res.Header().Get("Last-Modified"))
+-	size, _ := strconv.ParseInt(res.Header().Get("Content-Length"), 10, 64)
+-	return &size, &time
++	size, err := strconv.ParseInt(res.Header().Get("Content-Length"), 10, 64)
++	if err != nil || size < 0 {
++		return nil, nil
++	}
++	modTime, _ := http.ParseTime(res.Header().Get("Last-Modified"))
++	return &size, &modTime
+--- a/drivers/lanzou/driver.go
++++ b/drivers/lanzou/driver.go
+@@ -64,0 +65,15 @@
++}
++
++// NeedsWebDAVSizeRepair indicates whether a WebDAV client would receive the
++// rounded size from the listing before its first ranged download.
++func (d *LanZou) NeedsWebDAVSizeRepair(obj model.Obj) bool {
++	if !d.RepairFileInfo || obj.IsDir() {
++		return false
++	}
++	switch file := model.UnwrapObjName(obj).(type) {
++	case *FileOrFolder:
++		return !file.repairFlag
++	case *FileOrFolderByShareUrl:
++		return !file.repairFlag
++	}
++	return false
+--- /dev/null
++++ b/drivers/lanzou/password_ajax_test.go
+@@ -0,0 +1,26 @@
++package lanzou
++
++import "testing"
++
++func TestPasswordAjaxURL(t *testing.T) {
++	for _, tc := range []struct {
++		name        string
++		javascript  string
++		want        string
++		crossOrigin bool
++	}{
++		{"legacy", "url: '/ajaxm.php?file=12'", "https://pan.lanzoui.com/ajaxm.php?file=12", false},
++		{"iframe endpoint", "url: '/ajaxfiles.php?file=56'", "https://pan.lanzoui.com/ajaxfiles.php?file=56", false},
++		{"absolute", "url: 'https://apifile2.woozooo.com/ajaxfile.php?file=34', // download",
++			"https://apifile2.woozooo.com/ajaxfile.php?file=34", true},
++		{"foreign host", "url: 'https://apifile2.woozooo.com.example/ajaxfile.php?file=34'", "", false},
++		{"comment", "// url: 'https://apifile2.woozooo.com/ajaxfile.php?file=34'\n", "", false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			endpoint, crossOrigin := passwordAjaxURL("https://pan.lanzoui.com", RemoveJSComment(tc.javascript))
++			if endpoint != tc.want || crossOrigin != tc.crossOrigin {
++				t.Fatalf("passwordAjaxURL() = %q, %t; want %q, %t", endpoint, crossOrigin, tc.want, tc.crossOrigin)
++			}
++		})
++	}
++}
+--- a/server/webdav/prop.go
++++ b/server/webdav/prop.go
+@@ -13,0 +14 @@
++	"slices"
+@@ -19,0 +21 @@
++	"github.com/OpenListTeam/OpenList/v4/internal/fs"
+@@ -173,0 +176,17 @@
++func repairFileSize(ctx context.Context, path string, file model.Obj) model.Obj {
++	storage, err := fs.GetStorage(path, &fs.GetStoragesArgs{})
++	if err != nil {
++		return file
++	}
++	repairer, ok := storage.(interface{ NeedsWebDAVSizeRepair(model.Obj) bool })
++	if !ok || !repairer.NeedsWebDAVSizeRepair(file) {
++		return file
++	}
++	link, resolved, err := fs.Link(ctx, path, model.LinkArgs{})
++	if err != nil {
++		return file
++	}
++	link.Close()
++	return resolved
++}
++
+@@ -176,0 +196,5 @@
++	if !isDir && slices.ContainsFunc(pnames, func(name xml.Name) bool {
++		return name.Space == "DAV:" && (name.Local == "getcontentlength" || name.Local == "getetag")
++	}) {
++		fi = repairFileSize(ctx, name, fi)
++	}
