@@ -23,6 +23,10 @@ open "dist/OpenList Mac.app"
 
 在同一处开启「保存登录状态」，然后使用 App 的登录窗口登录一次。文件和高级管理会共用登录状态，重开 App 时从 macOS 钥匙串恢复。双因素账号在令牌到期后需要再次输入验证码。
 
+「设置 → App 更新」默认从 GitHub 检查并下载已签名的更新，退出 App 时安装。关闭「自动更新」后，可以用「检查 App 更新」手动检查和安装。首次从 v0.1.2 或更早版本升级，需要在 Releases 下载新版。
+
+安装了 Homebrew 后，「设置 → 依赖管理」会检测 OpenList 和 rclone，提供安装按钮，并在 Homebrew 发现新版本时提供更新按钮。更新会先安全停止受影响的 App 服务或挂载，再尝试恢复它们。
+
 ## 验证
 
 ```sh
@@ -33,4 +37,4 @@ open "dist/OpenList Mac.app"
 
 在已配置 GitHub 写入权限的开发目录运行 `git config --local core.hooksPath .githooks`，之后提交到本地 `main` 时会自动推送到 `origin/main`。推送失败时提交会保存在本地，可用 `git push origin main` 重试。
 
-新版本需要更新 `Packaging/Info.plist` 中的版本后提交，再推送对应的 `vX.Y.Z` 标签。GitHub Actions 会运行测试，构建 Apple Silicon 安装包，并将 ZIP 和 SHA-256 校验文件附到 Release。
+新版本需要更新 `Packaging/Info.plist` 中的版本和构建号码后提交，再推送对应的 `vX.Y.Z` 标签。GitHub Actions 会运行测试，构建 Apple Silicon 安装包，并将 ZIP、SHA-256 文件和已签名的 Sparkle 更新源附到 Release。签名私钥通过仓库的 `OPENLIST_SPARKLE_KEY` Actions Secret 提供。

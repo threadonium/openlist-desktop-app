@@ -90,6 +90,9 @@ final class AppModel: ObservableObject {
     @Published private(set) var loadingFiles = false
     @Published private(set) var loadingStorages = false
     @Published private(set) var acting = false
+    @Published private(set) var brewSnapshot: BrewSnapshot?
+    @Published private(set) var brewProgress: String?
+    @Published private(set) var brewMessage: String?
     @Published private(set) var quitBehavior = UserDefaults.standard.string(forKey: "quitBehavior")
         .flatMap(QuitBehavior.init(rawValue:)) ?? .stopServices
     @Published private(set) var rememberLogin = UserDefaults.standard.bool(forKey: "rememberLogin")
@@ -107,12 +110,14 @@ final class AppModel: ObservableObject {
 
     var api: OpenListAPI? { baseURL.map { OpenListAPI(base: $0, token: session?.token ?? "") } }
     var available: Bool { status.mode != "离线" }
+    private var changingDependency: Bool { acting && brewProgress != nil }
 
     func canWrite(_ path: String) -> Bool {
-        account != nil && (try? CloudPath.parts(path)) != nil
+        !changingDependency && account != nil && (try? CloudPath.parts(path)) != nil
     }
 
     private func requireWrite(_ path: String) throws {
+        guard !changingDependency else { throw DesktopError.message("正在管理依赖，请稍后重试。") }
         guard account != nil else { throw DesktopError.message("请先登录 OpenList。") }
         _ = try CloudPath.parts(path)
     }
@@ -235,8 +240,8 @@ final class AppModel: ObservableObject {
         guard !transferring.contains(where: { $0.status == "进行中" }) else {
             throw DesktopError.message("文件传输仍在进行，请等待完成后再退出。")
         }
+        guard !acting else { throw DesktopError.message("正在处理后台操作，请稍后再退出。") }
         guard quitBehavior == .stopServices else { return }
-        guard !acting else { throw DesktopError.message("后台助手正在处理操作，请稍后再退出。") }
         acting = true
         defer { acting = false }
         let services = [Locations.service] + Locations.previousServices
@@ -248,6 +253,108 @@ final class AppModel: ObservableObject {
                 if let message = reply.error { throw DesktopError.message(message) }
             }
         }
+    }
+
+    func refreshDependencies() async {
+        guard !acting, brewProgress == nil, let brew = Homebrew.detected else { return }
+        brewProgress = "正在检查依赖"
+        brewMessage = nil
+        defer { brewProgress = nil }
+        do { brewSnapshot = try await brew.snapshot() }
+        catch { brewMessage = error.localizedDescription }
+    }
+
+    func changeDependency(_ dependency: AppDependency, _ change: Homebrew.Change) async {
+        guard !acting, brewProgress == nil, let brew = Homebrew.detected else { return }
+        acting = true
+        brewProgress = change == .install ? "正在安装 \(dependency.title)" : "正在更新 \(dependency.title)"
+        brewMessage = nil
+        defer { acting = false; brewProgress = nil }
+
+        var paused: AgentStatus?
+        var failures: [String] = []
+        do {
+            let current = try await brew.snapshot()
+            brewSnapshot = current
+            if change == .upgrade {
+                guard let formula = current.formula(dependency),
+                      current.manages(dependency, path: dependency.executable(in: preferences)) else {
+                    throw DesktopError.message("当前的 \(dependency.title) 由其他方式安装。")
+                }
+                guard !formula.pinned else { throw DesktopError.message("Homebrew 已锁定此依赖版本。") }
+                guard formula.outdated else { brewMessage = "\(dependency.title) 已是最新版本。"; return }
+                paused = try await pauseForDependencyUpgrade(dependency)
+                try await brew.perform(.upgrade, dependency: dependency)
+                try await selectInstalledDependency(dependency, from: current)
+            } else if !dependency.isAvailable(in: preferences) {
+                if !FileManager.default.isExecutableFile(atPath: current.executable(dependency).path) {
+                    try await brew.perform(.install, dependency: dependency)
+                }
+                try await selectInstalledDependency(dependency, from: current)
+            }
+            brewMessage = "\(dependency.title) 已就绪。"
+        } catch { failures.append(error.localizedDescription) }
+
+        if let paused {
+            if paused.mode == "后台运行中" {
+                do { try await applyDependencyAgentRequest(.init(.start)) }
+                catch { failures.append("恢复 OpenList 失败：\(error.localizedDescription)") }
+            }
+            for profile in preferences.profiles where paused.mounts[profile.id]?.mounted == true
+                && status.mounts[profile.id]?.mounted != true {
+                do { try await applyDependencyAgentRequest(.init(.mount, profile: profile)) }
+                catch { failures.append("恢复「\(profile.name)」失败：\(error.localizedDescription)") }
+            }
+        }
+        do { brewSnapshot = try await brew.snapshot() }
+        catch { failures.append(error.localizedDescription) }
+        if !failures.isEmpty { brewMessage = failures.joined(separator: "\n") }
+    }
+
+    private func pauseForDependencyUpgrade(_ dependency: AppDependency) async throws -> AgentStatus? {
+        guard previousHelpers.isEmpty else { throw DesktopError.message("旧版后台助手仍在运行，请先完成助手迁移。") }
+        let hasHelper = try background.status == .enabled || helperIsRunning(Locations.service)
+        if hasHelper {
+            try await applyDependencyAgentRequest(.init(.status))
+        } else {
+            let online = await api?.ping() ?? false
+            status = AgentStatus(mode: online ? "已连接 · 外部实例" : "离线")
+        }
+        if dependency == .openlist, status.mode == "已连接 · 外部实例" {
+            throw DesktopError.message("外部 OpenList 实例正在运行。请先停止或接管它。")
+        }
+        guard hasHelper, dependency == .openlist || status.mounts.values.contains(where: \.mounted) else { return nil }
+        guard !transferring.contains(where: { $0.status == "进行中" }) else {
+            throw DesktopError.message("文件传输仍在进行，请等待完成后更新依赖。")
+        }
+        let prior = status
+        try await applyDependencyAgentRequest(.init(.stop))
+        return prior
+    }
+
+    private func selectInstalledDependency(_ dependency: AppDependency, from brew: BrewSnapshot) async throws {
+        let installed = brew.executable(dependency).path
+        guard FileManager.default.isExecutableFile(atPath: installed) else {
+            throw DesktopError.message("Homebrew 完成安装，但找不到 \(dependency.title) 的可执行文件。")
+        }
+        let selected = dependency.executable(in: preferences)
+        if FileManager.default.isExecutableFile(atPath: selected),
+           URL(fileURLWithPath: selected).resolvingSymlinksInPath()
+             == URL(fileURLWithPath: installed).resolvingSymlinksInPath() { return }
+        var updated = preferences
+        updated[keyPath: dependency.preference] = installed
+        if background.status == .enabled {
+            try await applyDependencyAgentRequest(.init(.savePreferences, preferences: updated))
+        } else {
+            try updated.save()
+        }
+        reloadPreferences()
+    }
+
+    private func applyDependencyAgentRequest(_ request: AgentRequest) async throws {
+        let reply = try await AgentCall.perform(request, timeout: 90)
+        status = reply.status
+        if let message = reply.error { throw DesktopError.message(message) }
     }
 
     private func poll() async {
@@ -547,6 +654,7 @@ final class AppModel: ObservableObject {
             guard await panel.begin() == .OK, let url = panel.url else { return }
             destination = url
         }
+        guard !changingDependency else { return }
         let transfer = beginTransfer(item.name, action: preview ? "预览" : "下载")
         do {
             try await api.download(CloudPath.child(item.name, of: path), to: destination, progress: progress(transfer))

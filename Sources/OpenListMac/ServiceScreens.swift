@@ -35,7 +35,9 @@ struct OverviewScreen: View {
                             } else if model.available {
                                 Button("接管服务…") { takeover = true }.buttonStyle(.borderedProminent).disabled(model.acting)
                             } else {
-                                Button("启动服务") { action(.start) }.buttonStyle(.borderedProminent).disabled(model.acting)
+                                Button("启动服务") { action(.start) }
+                                    .buttonStyle(.borderedProminent)
+                                    .disabled(model.acting || !AppDependency.openlist.isAvailable(in: model.preferences))
                             }
                         }
                         if let message = model.status.message {
@@ -53,10 +55,7 @@ struct OverviewScreen: View {
                                 location("OpenList", model.preferences.openlistPath)
                                 location("rclone", model.preferences.rclonePath)
                                 location("数据目录", model.preferences.dataURL.path)
-                                if model.preferences.openlistPath.isEmpty || model.preferences.rclonePath.isEmpty {
-                                    Text("brew install openlist rclone").font(.system(.caption, design: .monospaced))
-                                        .textSelection(.enabled)
-                                }
+                                SettingsLink { Text("安装与更新依赖") }.buttonStyle(.link)
                             }
                         }
                         Surface {

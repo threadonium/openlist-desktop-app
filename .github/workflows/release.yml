@@ -31,6 +31,10 @@ jobs:
           ./Scripts/test.sh
           ./Scripts/build-app.sh
           ./Scripts/package-release.sh
+      - name: Sign update feed
+        env:
+          OPENLIST_SPARKLE_KEY: ${{ secrets.OPENLIST_SPARKLE_KEY }}
+        run: ./Scripts/generate-appcast.sh
       - name: Publish Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -39,5 +43,5 @@ jobs:
             exit 0
           fi
           archive="dist/OpenList-Mac-${GITHUB_REF_NAME#v}-arm64.zip"
-          gh release create "$GITHUB_REF_NAME" "$archive" "$archive.sha256" \
+          gh release create "$GITHUB_REF_NAME" "$archive" "$archive.sha256" dist/appcast.xml \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "OpenList Mac $GITHUB_REF_NAME" --generate-notes

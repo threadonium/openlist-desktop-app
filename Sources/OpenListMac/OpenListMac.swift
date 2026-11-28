@@ -33,6 +33,7 @@ struct OpenListMac: App {
         .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(after: .appSettings) {
+                CheckForUpdatesButton(updates: delegate.updates)
                 Button("刷新文件列表") { model.loadFiles(force: true) }.keyboardShortcut("r")
                 Button("连接 OpenList…") { model.showLogin = true }
             }
@@ -45,7 +46,7 @@ struct OpenListMac: App {
         }
 
         Settings {
-            DesktopSettings(model: model).padding(20)
+            DesktopSettings(model: model, updates: delegate.updates).padding(20)
         }
     }
 }
@@ -53,7 +54,12 @@ struct OpenListMac: App {
 @MainActor
 private final class DesktopAppDelegate: NSObject, NSApplicationDelegate {
     let model = AppModel()
+    let updates = AppUpdates()
     private var terminating = false
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        updates.start()
+    }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !terminating else { return .terminateLater }
@@ -74,6 +80,14 @@ private final class DesktopAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         return .terminateLater
+    }
+}
+
+private struct CheckForUpdatesButton: View {
+    @ObservedObject var updates: AppUpdates
+
+    var body: some View {
+        Button("检查 App 更新…", action: updates.check).disabled(!updates.canCheck)
     }
 }
 
@@ -290,6 +304,7 @@ struct LoginSheet: View {
 
 struct DesktopSettings: View {
     @ObservedObject var model: AppModel
+    @ObservedObject var updates: AppUpdates
     @ViewState private var draft = Preferences()
 
     var body: some View {
@@ -313,16 +328,36 @@ struct DesktopSettings: View {
                 Text("使用原生登录一次，文件和高级管理会共用登录状态。")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Section("本机安装") {
+            Section("App 更新") {
+                LabeledContent("当前版本", value: updates.version)
+                Toggle("自动更新", isOn: Binding(get: { updates.automatic }, set: updates.setAutomatic))
+                    .disabled(updates.error != nil || updates.checking)
+                Text("开启后从 GitHub 下载已签名的更新，并在退出时安装。")
+                    .font(.caption).foregroundStyle(.secondary)
+                CheckForUpdatesButton(updates: updates)
+                if let error = updates.error {
+                    Text(error).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                }
+            }
+            Section("依赖管理") {
+                ForEach(AppDependency.allCases, content: dependencyRow)
+                if Homebrew.detected != nil {
+                    Button("检查依赖更新") { Task { await model.refreshDependencies() } }
+                        .disabled(model.acting || model.brewProgress != nil)
+                } else {
+                    Link("获取 Homebrew", destination: URL(string: "https://brew.sh/")!)
+                }
+                if let progress = model.brewProgress {
+                    ProgressView(progress).controlSize(.small)
+                }
+                if let message = model.brewMessage {
+                    Text(message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                }
+            }
+            Section("安装位置") {
                 pathPicker("OpenList", value: $draft.openlist, detected: draft.openlistPath, directory: false)
                 pathPicker("rclone", value: $draft.rclone, detected: draft.rclonePath, directory: false)
                 pathPicker("数据目录", value: $draft.dataDirectory, detected: draft.dataURL.path, directory: true)
-            }
-            if draft.openlistPath.isEmpty || draft.rclonePath.isEmpty {
-                Section("Homebrew 安装") {
-                    Text("brew install openlist rclone").font(.system(.body, design: .monospaced))
-                        .textSelection(.enabled)
-                }
             }
             HStack {
                 Spacer()
@@ -331,8 +366,47 @@ struct DesktopSettings: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 545, height: 475)
+        .frame(width: 560, height: 560)
         .onAppear { draft = model.preferences }
+        .onChange(of: model.preferences) { old, new in
+            if draft == old { draft = new }
+            else {
+                for dependency in AppDependency.allCases where draft[keyPath: dependency.preference] == old[keyPath: dependency.preference] {
+                    draft[keyPath: dependency.preference] = new[keyPath: dependency.preference]
+                }
+            }
+        }
+        .task { await model.refreshDependencies() }
+    }
+
+    private func dependencyRow(_ dependency: AppDependency) -> some View {
+        let installed = dependency.isAvailable(in: model.preferences)
+        let path = dependency.executable(in: model.preferences)
+        let managed = model.brewSnapshot?.manages(dependency, path: path) == true
+        let formula = model.brewSnapshot?.formula(dependency)
+        return LabeledContent(dependency.title) {
+            HStack {
+                if !installed {
+                    Text("尚未安装").foregroundStyle(.secondary)
+                    if Homebrew.detected != nil {
+                        Button(formula?.installedVersion == nil ? "安装" : "使用 Homebrew 版本") {
+                            Task { await model.changeDependency(dependency, .install) }
+                        }.disabled(model.acting || model.brewProgress != nil)
+                    }
+                } else if managed {
+                    Text(formula?.installedVersion ?? "已安装").foregroundStyle(.secondary)
+                    if formula?.pinned == true {
+                        Text("已锁定").foregroundStyle(.secondary)
+                    } else if formula?.outdated == true {
+                        Button("更新至 \(formula?.versions.stable ?? "新版")") {
+                            Task { await model.changeDependency(dependency, .upgrade) }
+                        }.disabled(model.acting || model.brewProgress != nil)
+                    }
+                } else {
+                    Text(model.brewSnapshot == nil ? "已安装" : "自定义安装").foregroundStyle(.secondary)
+                }
+            }
+        }
     }
 
     private func pathPicker(_ title: String, value: Binding<String>, detected: String, directory: Bool) -> some View {

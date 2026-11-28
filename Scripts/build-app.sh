@@ -16,13 +16,20 @@ swift_flags=(--build-system native --disable-sandbox --cache-path .build/swiftpm
     --security-path .build/swiftpm-security --configuration "$mode")
 swift build "${swift_flags[@]}"
 build="$(swift build "${swift_flags[@]}" --show-bin-path)"
+sparkle="$(find "$root/.build/artifacts" -path '*/macos-arm64_x86_64/Sparkle.framework' -print -quit)"
+if [[ ! -d "$sparkle" ]]; then
+    printf '%s\n' 'Sparkle.framework is missing from the Swift package artifacts.' >&2
+    exit 1
+fi
 mkdir -p "$root/dist"
 staging="$(mktemp -d "$root/dist/.openlist-build.XXXXXX")"
 trap 'rm -rf "$staging"' EXIT
 bundle="$staging/OpenList Mac.app"
 contents="$bundle/Contents"
-mkdir -p "$contents/MacOS" "$contents/Library/LaunchAgents" "$contents/Resources"
+mkdir -p "$contents/MacOS" "$contents/Library/LaunchAgents" "$contents/Resources" "$contents/Frameworks"
 install -m 755 "$build/OpenListMac" "$build/OpenListAgent" "$contents/MacOS/"
+ditto "$sparkle" "$contents/Frameworks/Sparkle.framework"
+install -m 644 "$(dirname "$sparkle")/../../LICENSE" "$contents/Resources/Sparkle-LICENSE.txt"
 install -m 644 Packaging/Info.plist "$contents/Info.plist"
 install -m 644 Packaging/local.openlist.mac.background*.plist "$contents/Library/LaunchAgents/"
 swift -module-cache-path "$CLANG_MODULE_CACHE_PATH" Packaging/make-icon.swift "$contents/Resources/OpenListMac.icns"
