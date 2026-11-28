@@ -31,7 +31,7 @@ open "dist/OpenList Mac.app"
 
 安装了 Homebrew 后，「设置 → 依赖管理」会检测 OpenList 和 rclone，提供安装按钮，并在 Homebrew 发现新版本时提供更新按钮。更新会先安全停止受影响的 App 服务或挂载，再尝试恢复它们。
 
-若蓝奏云日志出现 `not find file id` 或文件大小不匹配，可以用 Go 1.27 构建带修复的 OpenList 4.2.10。补丁支持带提取码的新下载页面，并让 WebDAV 在首次下载前提供准确的文件大小。运行 `./Scripts/build-lanzou-openlist.sh` 后，在 App 设置中将 OpenList 可执行文件设为构建出的 `dist/openlist-lanzou`，并在蓝奏云存储中开启「修复文件信息」。[查看补丁](Patches/openlist-v4.2.10-lanzou.patch)
+若蓝奏云日志出现 `not find file id` 或文件大小不匹配，可以用 Go 1.27 构建带修复的 OpenList 4.2.10。补丁支持带提取码的新下载页面，并让 WebDAV 在首次下载前提供准确的文件大小。运行 `./Scripts/build-openlist-backend.sh` 后，在 App 设置中将 OpenList 可执行文件设为构建出的 `dist/openlist-patched`。这个后端供所有存储共用。在蓝奏云存储中开启「修复文件信息」。[查看补丁](Patches/openlist-v4.2.10-compatibility.patch)
 
 在「挂载」页面选择「移除配置」时，如果还有本机缓存，可确认「清除缓存并移除」。缓存里尚未上传的文件会丢失。需要保留这些文件时，请先重新挂载并等待写回完成。
 

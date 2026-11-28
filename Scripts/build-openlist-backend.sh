@@ -6,7 +6,7 @@ version=v4.2.10
 go_command="${OPENLIST_GO:-go}"
 command -v "$go_command" >/dev/null
 mkdir -p .build dist
-workspace="$(mktemp -d "$PWD/.build/openlist-lanzou.XXXXXXXX")"
+workspace="$(mktemp -d "$PWD/.build/openlist-backend.XXXXXXXX")"
 trap '/bin/rm -r "$workspace"' EXIT
 
 backend="$workspace/backend.tar.gz"
@@ -23,10 +23,10 @@ mkdir -p "$source/public/dist"
 tar -xzf "$frontend" -C "$source/public/dist"
 repo="$PWD"
 cd "$source"
-/usr/bin/patch -p1 -i "$repo/Patches/openlist-v4.2.10-lanzou.patch"
+/usr/bin/patch -p1 -i "$repo/Patches/openlist-v4.2.10-compatibility.patch"
 "$go_command" test -tags jsoniter ./drivers/lanzou ./server/webdav
 module=github.com/OpenListTeam/OpenList/v4/internal/conf
 "$go_command" build -trimpath -tags jsoniter \
-    -ldflags "-w -s -X $module.Version=$version-lanzou.2 -X $module.WebVersion=$version" \
-    -o "$repo/dist/openlist-lanzou" .
-printf '%s\n' "$repo/dist/openlist-lanzou"
+    -ldflags "-w -s -X $module.Version=$version-patched.2 -X $module.WebVersion=$version" \
+    -o "$repo/dist/openlist-patched" .
+printf '%s\n' "$repo/dist/openlist-patched"
