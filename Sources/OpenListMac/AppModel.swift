@@ -98,6 +98,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var rememberLogin = UserDefaults.standard.bool(forKey: "rememberLogin")
     @Published private(set) var webSession = WebSession()
     @Published var error: String?
+    @Published var blockedUnmount: MountProfile?
     @Published var fileError: String?
     @Published var storageError: String?
     @Published var webRoute = "@manage"
@@ -409,6 +410,7 @@ final class AppModel: ObservableObject {
 
     func command(_ request: AgentRequest, openApprovalSettings: Bool = true) async {
         guard !acting else { return }
+        blockedUnmount = nil
         acting = true
         defer { acting = false }
         do {
@@ -423,11 +425,19 @@ final class AppModel: ObservableObject {
                 await restoreAccount()
                 loadFiles()
             }
-            if let message = reply.error { throw DesktopError.message(message) }
+            if let message = reply.error {
+                if reply.canForceUnmount == true { blockedUnmount = request.profile }
+                throw DesktopError.message(message)
+            }
         } catch {
             if helperApproval, openApprovalSettings { openBackgroundSettings() }
             self.error = error.localizedDescription
         }
+    }
+
+    func dismissCommandError() {
+        blockedUnmount = nil
+        error = nil
     }
 
     func save(_ updated: Preferences) async {

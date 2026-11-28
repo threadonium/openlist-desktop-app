@@ -247,10 +247,23 @@ struct DesktopWindow: View {
         }
         .sheet(isPresented: $model.showLogin) { LoginSheet(model: model) }
         .sheet(item: $mountDraft) { draft in MountSheet(model: model, initialPath: draft.path) }
-        .alert("OpenList Mac", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
-            Button("好") { model.error = nil }
+        .alert(model.blockedUnmount == nil ? "OpenList Mac" : "挂载仍被占用",
+               isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.dismissCommandError() } })) {
+            if let profile = model.blockedUnmount {
+                Button("强制卸载", role: .destructive) {
+                    model.dismissCommandError()
+                    Task { await model.command(.init(.forceUnmount, profile: profile)) }
+                }
+                Button("取消", role: .cancel) { model.dismissCommandError() }
+            } else {
+                Button("好") { model.dismissCommandError() }
+            }
         } message: {
-            Text(model.error ?? "")
+            if model.blockedUnmount != nil {
+                Text("\(model.error ?? "") 如果强制卸载，正在读取的应用可能会收到文件访问错误。")
+            } else {
+                Text(model.error ?? "")
+            }
         }
     }
 }

@@ -226,7 +226,7 @@ public struct ServerConfig {
 public struct AgentRequest: Codable {
     public enum Action: String, Codable {
         case status, opened, start, stop, restart, takeOver, saveConfig, savePreferences
-        case mount, unmount, saveMount, removeMount, removeMountAndClearCache
+        case mount, unmount, forceUnmount, saveMount, removeMount, removeMountAndClearCache
     }
     public var action: Action
     public var profile: MountProfile?
@@ -273,9 +273,11 @@ public struct AgentStatus: Codable, Equatable {
 public struct AgentReply: Codable {
     public var status: AgentStatus
     public var error: String?
-    public init(status: AgentStatus, error: String? = nil) {
+    public var canForceUnmount: Bool?
+    public init(status: AgentStatus, error: String? = nil, canForceUnmount: Bool? = nil) {
         self.status = status
         self.error = error
+        self.canForceUnmount = canForceUnmount
     }
 }
 

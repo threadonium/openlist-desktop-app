@@ -11,6 +11,13 @@ private struct CommandResult {
     let output: String
 }
 
+private struct BusyMount: LocalizedError {
+    let message: String
+    let canForce: Bool
+
+    var errorDescription: String? { message }
+}
+
 private func run(_ executable: String, _ arguments: [String], input: Data? = nil,
                  environment: [String: String] = [:], timeout: Double = 8) throws -> CommandResult {
     let process = Process()
@@ -188,8 +195,8 @@ private final class Supervisor {
                 try updated.save()
             case .mount:
                 try mount(try savedProfile(request, in: prefs), prefs)
-            case .unmount:
-                try unmount(try savedProfile(request, in: prefs), prefs)
+            case .unmount, .forceUnmount:
+                try unmount(try savedProfile(request, in: prefs), prefs, forceIfBusy: request.action == .forceUnmount)
             case .saveMount:
                 try saveMount(request, prefs)
             case .removeMount, .removeMountAndClearCache:
@@ -197,6 +204,9 @@ private final class Supervisor {
                 try removeMount(profile, prefs, clearCache: request.action == .removeMountAndClearCache)
             }
             return AgentReply(status: status())
+        } catch let busy as BusyMount {
+            return AgentReply(status: status(), error: busy.message,
+                              canForceUnmount: request.action == .unmount && busy.canForce ? true : nil)
         } catch {
             return AgentReply(status: status(), error: error.localizedDescription)
         }
@@ -492,14 +502,24 @@ private final class Supervisor {
 
     private func hasPendingCache(_ profile: MountProfile) -> Bool {
         let metadata = profile.cacheURL.appendingPathComponent("vfsMeta")
-        guard let entries = files.enumerator(at: metadata, includingPropertiesForKeys: [.isRegularFileKey]) else { return false }
-        for case let url as URL in entries where (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+        guard let exists = try? cacheExists(metadata) else { return true }
+        guard exists else { return false }
+        guard let attributes = try? files.attributesOfItem(atPath: metadata.path),
+              attributes[.type] as? FileAttributeType == .typeDirectory else { return true }
+        var unreadable = false
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey]
+        guard let entries = files.enumerator(at: metadata, includingPropertiesForKeys: Array(keys),
+                                             errorHandler: { _, _ in unreadable = true; return false }) else { return true }
+        for case let url as URL in entries {
+            guard let values = try? url.resourceValues(forKeys: keys) else { return true }
+            if values.isDirectory == true { continue }
+            guard values.isRegularFile == true else { return true }
             guard let data = try? Data(contentsOf: url),
                   let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                   let dirty = object["Dirty"] as? Bool else { return true }
             if dirty { return true }
         }
-        return false
+        return unreadable
     }
 
     private func mount(_ profile: MountProfile, _ prefs: Preferences) throws {
@@ -611,7 +631,8 @@ private final class Supervisor {
         }
     }
 
-    private func unmount(_ profile: MountProfile, _ prefs: Preferences, discardingWrites: Bool = false) throws {
+    private func unmount(_ profile: MountProfile, _ prefs: Preferences,
+                         discardingWrites: Bool = false, forceIfBusy: Bool = false) throws {
         if nfsMounted(profile.mountURL) {
             if discardingWrites {
                 guard workers[profile.id]?.isRunning == true else {
@@ -620,10 +641,7 @@ private final class Supervisor {
             } else {
                 try checkIdle(profile, prefs)
             }
-            let result = try run("/sbin/umount", [profile.mountURL.path])
-            guard result.status == 0, !nfsMounted(profile.mountURL) else {
-                throw DesktopError.message("「\(profile.name)」正在被使用。关闭相关 Finder 窗口与文件后重试。")
-            }
+            try detachMount(profile, prefs, forceIfBusy: forceIfBusy)
         }
         if let process = workers[profile.id], process.isRunning {
             process.terminate()
@@ -633,6 +651,58 @@ private final class Supervisor {
         }
         workers[profile.id] = nil
         recent[profile.id] = MountStatus("未挂载")
+    }
+
+    private func detachMount(_ profile: MountProfile, _ prefs: Preferences, forceIfBusy: Bool) throws {
+        let path = profile.mountURL.path
+        let environment = ["LC_ALL": "C"]
+        let result = try run("/sbin/umount", [path], environment: environment)
+        guard nfsMounted(profile.mountURL) else { return }
+        guard result.output.localizedCaseInsensitiveContains("resource busy")
+                || result.output.localizedCaseInsensitiveContains("device busy") else {
+            let detail = result.output.split(separator: "\n").first.map { "（\($0)）" } ?? ""
+            throw DesktopError.message("macOS 未能卸载「\(profile.name)」。\(detail)")
+        }
+
+        let use = openMountFiles(profile.mountURL)
+        let knownOwner = workers[profile.id]?.isRunning == true
+        let canForce = knownOwner && use.onlyReaders && !hasPendingCache(profile)
+        let holder = use.names.isEmpty ? "macOS 报告挂载点仍被占用。" : "「\(use.names.joined(separator: "、"))」仍在使用此挂载。"
+        let message = "\(holder)请关闭相关应用或文件后重试。"
+        guard forceIfBusy else { throw BusyMount(message: message, canForce: canForce) }
+        guard canForce else {
+            throw DesktopError.message("\(holder)无法确认当前占用均为只读且缓存已写回，暂时无法强制卸载。")
+        }
+        try checkIdle(profile, prefs)
+        let forced = try run("/sbin/umount", ["-f", path], environment: environment)
+        guard !nfsMounted(profile.mountURL) else {
+            let detail = forced.output.split(separator: "\n").first.map { "（\($0)）" } ?? ""
+            throw DesktopError.message("macOS 未能强制卸载「\(profile.name)」。\(detail)")
+        }
+    }
+
+    private func openMountFiles(_ url: URL) -> (names: [String], onlyReaders: Bool) {
+        guard let result = try? run("/usr/sbin/lsof", ["-nP", "-S", "2", "-Fpcfa", "+f", "--", url.path], timeout: 3) else {
+            return ([], false)
+        }
+        let lines = result.output.split(separator: "\n")
+        var pid: Int32?
+        var names = Set<String>()
+        for line in lines {
+            if line.first == "p" { pid = Int32(line.dropFirst()) }
+            if line.first == "c", let pid {
+                let app = executable(of: pid).flatMap { path in
+                    URL(fileURLWithPath: path).pathComponents.first { $0.hasSuffix(".app") }
+                }
+                names.insert(app.map { String($0.dropLast(4)) } ?? String(line.dropFirst()) + " (PID \(pid))")
+            }
+        }
+        let descriptors = lines.filter { $0.first == "f" }
+        let modes = lines.filter { $0.first == "a" }
+        let fieldTags: Set<Character> = ["p", "c", "f", "a"]
+        let onlyReaders = result.status == 0 && !descriptors.isEmpty && modes.count == descriptors.count
+            && modes.allSatisfy { $0 == "ar" } && lines.allSatisfy { $0.first.map(fieldTags.contains) == true }
+        return (Array(names.sorted().prefix(4)), onlyReaders)
     }
 
     private func unmountAll(_ prefs: Preferences) throws {
