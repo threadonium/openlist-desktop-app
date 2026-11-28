@@ -357,6 +357,7 @@ struct DesktopSettings: View {
     @ObservedObject var model: AppModel
     @ObservedObject var updates: AppUpdates
     @ViewState private var draft = Preferences()
+    @ViewState private var showCache = false
 
     var body: some View {
         Form {
@@ -378,6 +379,9 @@ struct DesktopSettings: View {
                 Toggle("保存登录状态", isOn: Binding(get: { model.rememberLogin }, set: model.setRememberLogin))
                 Text("使用原生登录一次，文件和高级管理会共用登录状态。")
                     .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("本机缓存") {
+                Button("管理缓存…") { showCache = true }
             }
             Section("App 更新") {
                 LabeledContent("当前版本", value: updates.version)
@@ -418,6 +422,7 @@ struct DesktopSettings: View {
         }
         .formStyle(.grouped)
         .frame(width: 560, height: 560)
+        .sheet(isPresented: $showCache) { CacheScreen(model: model) }
         .onAppear { draft = model.preferences }
         .onChange(of: model.preferences) { old, new in
             if draft == old { draft = new }

@@ -34,6 +34,7 @@ public enum Locations {
     public static let logs = home.appendingPathComponent("Logs", isDirectory: true)
     public static let mounts = home.appendingPathComponent("Mounts", isDirectory: true)
     public static let cache = home.appendingPathComponent("Upload Cache", isDirectory: true)
+    public static let previews = home.appendingPathComponent("Preview Cache", isDirectory: true)
     public static let sockets = URL(fileURLWithPath: "/tmp/openlist-mac-\(getuid())", isDirectory: true)
 
     public static func makePrivate(_ directory: URL) throws {
@@ -226,20 +227,22 @@ public struct ServerConfig {
 public struct AgentRequest: Codable {
     public enum Action: String, Codable {
         case status, opened, start, stop, restart, takeOver, saveConfig, savePreferences
-        case mount, unmount, forceUnmount, saveMount, removeMount, removeMountAndClearCache
+        case mount, unmount, forceUnmount, saveMount, removeMount, removeMountAndClearCache, clearMountCache
     }
     public var action: Action
     public var profile: MountProfile?
     public var password: String?
     public var fields: ServerFields?
     public var preferences: Preferences?
+    public var cacheID: UUID?
     public init(_ action: Action, profile: MountProfile? = nil, password: String? = nil,
-                fields: ServerFields? = nil, preferences: Preferences? = nil) {
+                fields: ServerFields? = nil, preferences: Preferences? = nil, cacheID: UUID? = nil) {
         self.action = action
         self.profile = profile
         self.password = password
         self.fields = fields
         self.preferences = preferences
+        self.cacheID = cacheID
     }
 }
 

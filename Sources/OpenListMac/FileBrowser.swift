@@ -268,11 +268,19 @@ final class PreviewPanel: NSObject, NSWindowDelegate {
     static let shared = PreviewPanel()
     private var window: NSWindow?
     private var location: URL?
+    private var externalFolders: Set<URL> = []
+
+    var protectedFolders: Set<URL> {
+        guard let location else { return externalFolders }
+        return externalFolders.union([location.deletingLastPathComponent().resolvingSymlinksInPath()])
+    }
 
     func show(_ url: URL) {
         window?.close()
         guard let view = QLPreviewView(frame: NSRect(x: 0, y: 0, width: 720, height: 525), style: .normal) else {
-            NSWorkspace.shared.open(url)
+            if NSWorkspace.shared.open(url) {
+                externalFolders.insert(url.deletingLastPathComponent().resolvingSymlinksInPath())
+            }
             return
         }
         view.previewItem = url as NSURL

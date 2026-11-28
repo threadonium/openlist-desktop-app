@@ -202,6 +202,9 @@ private final class Supervisor {
             case .removeMount, .removeMountAndClearCache:
                 let profile = try savedProfile(request, in: prefs)
                 try removeMount(profile, prefs, clearCache: request.action == .removeMountAndClearCache)
+            case .clearMountCache:
+                guard let id = request.cacheID else { throw DesktopError.message("缺少挂载缓存 ID。") }
+                try clearMountCache(id, prefs)
             }
             return AgentReply(status: status())
         } catch let busy as BusyMount {
@@ -263,6 +266,59 @@ private final class Supervisor {
         if lstat(url.path, &info) == 0 { return true }
         if errno == ENOENT { return false }
         throw DesktopError.message("无法检查本机缓存。")
+    }
+
+    private func clearMountCache(_ id: UUID, _ prefs: Preferences) throws {
+        let cache = Locations.cache.appendingPathComponent(id.uuidString, isDirectory: true)
+        guard try cacheExists(cache) else { return }
+        try Locations.makePrivate(Locations.cache)
+        try Locations.makePrivate(cache)
+        let profile = prefs.profiles.first { $0.id == id }
+        let mounted = profile.map { nfsMounted($0.mountURL) } ?? false
+        if mounted, let profile {
+            guard workers[id]?.isRunning == true else {
+                throw DesktopError.message("请先在 Finder 中推出此挂载，再清除缓存。")
+            }
+            try unmount(profile, prefs)
+        }
+        var cleanupError: Error?
+        do {
+            let parent = Locations.mounts.appendingPathComponent(id.uuidString, isDirectory: true)
+            guard workers[id]?.isRunning != true, !hasMount(at: parent, includingDescendants: true),
+                  !hasMount(at: cache, includingDescendants: true), try !cacheHasProcess(cache) else {
+                throw DesktopError.message("挂载缓存正在使用，请退出相关挂载后再试。")
+            }
+            try LocalCache.requireCleanMount(at: cache)
+            try files.removeItem(at: cache)
+        } catch {
+            cleanupError = error
+        }
+        if mounted, let profile {
+            do { try mount(profile, prefs) }
+            catch {
+                let result = cleanupError.map { $0.localizedDescription } ?? "缓存已清除。"
+                throw DesktopError.message("\(result)重新挂载失败：\(error.localizedDescription)")
+            }
+        }
+        if let cleanupError { throw cleanupError }
+    }
+
+    private func cacheHasProcess(_ cache: URL) throws -> Bool {
+        let capacity = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
+        guard capacity > 0 else { throw DesktopError.message("无法检查挂载缓存的占用状态。") }
+        var pids = [pid_t](repeating: 0, count: Int(capacity) / MemoryLayout<pid_t>.stride + 128)
+        let used = pids.withUnsafeMutableBytes { proc_listpids(UInt32(PROC_ALL_PIDS), 0, $0.baseAddress, Int32($0.count)) }
+        guard used > 0, Int(used) < pids.count * MemoryLayout<pid_t>.stride else {
+            throw DesktopError.message("无法检查挂载缓存的占用状态。")
+        }
+        let path = canonical(cache.path)
+        return pids.prefix(Int(used) / MemoryLayout<pid_t>.stride).filter { $0 > 0 }.contains { pid in
+            let argv = arguments(of: pid)
+            if let index = argv.firstIndex(of: "--cache-dir"), argv.indices.contains(index + 1) {
+                return canonical(argv[index + 1]) == path
+            }
+            return argv.contains { $0.hasPrefix("--cache-dir=") && canonical(String($0.dropFirst(12))) == path }
+        }
     }
 
     private func saveMount(_ request: AgentRequest, _ prefs: Preferences) throws {

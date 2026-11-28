@@ -107,6 +107,8 @@ final class AppModel: ObservableObject {
     private var restoringAccount = false
     private var fileTask: Task<Void, Never>?
     private var storageTask: Task<Void, Never>?
+    private var downloadingPreviews: Set<URL> = []
+    private var clearingPreviews = false
     private let credentials = LocalCredentials()
     private let background = SMAppService.agent(plistName: Locations.plist)
     private let helperRegistrationKey = "backgroundHelperRegistration"
@@ -411,28 +413,47 @@ final class AppModel: ObservableObject {
     func command(_ request: AgentRequest, openApprovalSettings: Bool = true) async {
         guard !acting else { return }
         blockedUnmount = nil
-        acting = true
-        defer { acting = false }
         do {
-            if previousHelpers.isEmpty { try await prepareCurrentHelper() }
-            else { try await upgradeHelper() }
-            let reply = try await AgentCall.perform(request, timeout: 90)
-            let wasAvailable = available
-            let oldURL = baseURL
-            status = reply.status
-            reloadPreferences()
-            if available, !wasAvailable || oldURL != baseURL {
-                await restoreAccount()
-                loadFiles()
-            }
-            if let message = reply.error {
-                if reply.canForceUnmount == true { blockedUnmount = request.profile }
-                throw DesktopError.message(message)
-            }
+            try await performCommand(request)
         } catch {
             if helperApproval, openApprovalSettings { openBackgroundSettings() }
             self.error = error.localizedDescription
         }
+    }
+
+    private func performCommand(_ request: AgentRequest) async throws {
+        guard !acting else { throw DesktopError.message("App 正在处理另一项操作，请稍后重试。") }
+        acting = true
+        defer { acting = false }
+        if previousHelpers.isEmpty { try await prepareCurrentHelper() }
+        else { try await upgradeHelper() }
+        let reply = try await AgentCall.perform(request, timeout: 90)
+        let wasAvailable = available
+        let oldURL = baseURL
+        status = reply.status
+        reloadPreferences()
+        if available, !wasAvailable || oldURL != baseURL {
+            await restoreAccount()
+            loadFiles()
+        }
+        if let message = reply.error {
+            if reply.canForceUnmount == true { blockedUnmount = request.profile }
+            throw DesktopError.message(message)
+        }
+    }
+
+    func clearMountCache(_ id: UUID) async throws {
+        try await performCommand(.init(.clearMountCache, cacheID: id))
+    }
+
+    func clearPreviewCache() async throws {
+        clearingPreviews = true
+        defer { clearingPreviews = false }
+        let protected = downloadingPreviews.union(PreviewPanel.shared.protectedFolders)
+        try await Task.detached(priority: .utility) {
+            try LocalCache.clearPreview(in: Locations.previews, temporary: FileManager.default.temporaryDirectory,
+                                        keeping: protected)
+        }.value
     }
 
     func dismissCommandError() {
@@ -682,30 +703,42 @@ final class AppModel: ObservableObject {
     }
 
     func download(_ item: CloudItem, preview: Bool) async {
-        guard let api else { return }
+        guard let api, !changingDependency else { return }
+        let remotePath: String
+        do { remotePath = try CloudPath.child(item.name, of: path) }
+        catch { self.error = error.localizedDescription; return }
         let destination: URL
+        let previewFolder: URL?
         if preview {
-            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("openlist-preview-\(UUID().uuidString)")
-            do { try Locations.makePrivate(folder) }
+            guard !clearingPreviews else { error = "正在清理预览缓存，请稍后重试。"; return }
+            let folder = Locations.previews.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            do {
+                try Locations.makePrivate(Locations.previews)
+                try Locations.makePrivate(folder)
+            }
             catch { self.error = error.localizedDescription; return }
-            destination = folder.appendingPathComponent(item.name)
+            let resolved = folder.resolvingSymlinksInPath()
+            previewFolder = resolved
+            downloadingPreviews.insert(resolved)
+            destination = resolved.appendingPathComponent(item.name)
         } else {
             let panel = NSSavePanel()
             panel.nameFieldStringValue = item.name
-            guard await panel.begin() == .OK, let url = panel.url else { return }
+            guard await panel.begin() == .OK, let url = panel.url, !changingDependency else { return }
             destination = url
+            previewFolder = nil
         }
-        guard !changingDependency else { return }
+        defer { if let previewFolder { downloadingPreviews.remove(previewFolder) } }
         let transfer = beginTransfer(item.name, action: preview ? "预览" : "下载")
         do {
-            try await api.download(CloudPath.child(item.name, of: path), to: destination, progress: progress(transfer))
+            try await api.download(remotePath, to: destination, progress: progress(transfer))
             finish(transfer, state: "已下载")
             if preview { PreviewPanel.shared.show(destination) }
         } catch {
             checkSession(error, api: api)
             finish(transfer, state: "失败")
             self.error = error.localizedDescription
-            if preview { try? FileManager.default.removeItem(at: destination.deletingLastPathComponent()) }
+            if let previewFolder { try? FileManager.default.removeItem(at: previewFolder) }
         }
     }
 
