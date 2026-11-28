@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Darwin
 import DesktopCore
 import Foundation
@@ -107,6 +108,16 @@ final class AppModel: ObservableObject {
     private var fileTask: Task<Void, Never>?
     private var storageTask: Task<Void, Never>?
     private let background = SMAppService.agent(plistName: Locations.plist)
+    private let helperRegistrationKey = "backgroundHelperRegistration"
+    private lazy var helperRegistrationID: String? = {
+        let bundle = Bundle.main.bundleURL
+        let executable = bundle.appendingPathComponent("Contents/MacOS/OpenListAgent")
+        let plist = bundle.appendingPathComponent("Contents/Library/LaunchAgents/" + Locations.plist)
+        guard let binary = try? Data(contentsOf: executable, options: .mappedIfSafe),
+              let configuration = try? Data(contentsOf: plist) else { return nil }
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+        return "\(bundle.resolvingSymlinksInPath().path):\(build):\(SHA256.hash(data: binary)):\(SHA256.hash(data: configuration))"
+    }()
 
     var api: OpenListAPI? { baseURL.map { OpenListAPI(base: $0, token: session?.token ?? "") } }
     var available: Bool { status.mode != "离线" }
@@ -163,15 +174,10 @@ final class AppModel: ObservableObject {
     }
 
     private func launch() async {
-        if !previousHelpers.isEmpty {
-            acting = true
-            do { try await upgradeHelper() }
-            catch { self.error = error.localizedDescription }
-            acting = false
-        }
-        updateHelper()
-        if helperEnabled, preferences.startOnOpen, preferences.managed {
-            await command(.init(.opened))
+        if preferences.managed, preferences.startOnOpen {
+            await command(.init(.opened), openApprovalSettings: false)
+        } else if !previousHelpers.isEmpty || (preferences.managed && preferences.startOnLogin) {
+            await command(.init(.status), openApprovalSettings: false)
         }
         await poll()
     }
@@ -201,10 +207,7 @@ final class AppModel: ObservableObject {
             }
             try await previous.service.unregister()
         }
-        updateHelper()
-        if !helperEnabled { try background.register() }
-        updateHelper()
-        if helperApproval { throw DesktopError.message("请在系统设置中重新启用 OpenList Mac 后台项目。") }
+        try await prepareCurrentHelper()
         if managedServerWasRunning || (previousUnavailable && preferences.managed && preferences.startOnOpen) {
             try await requireAgentSuccess(.init(.start))
         }
@@ -214,6 +217,36 @@ final class AppModel: ObservableObject {
             catch { if firstFailure == nil { firstFailure = error } }
         }
         if let firstFailure { throw firstFailure }
+    }
+
+    private func prepareCurrentHelper() async throws {
+        defer { updateHelper() }
+        guard background.status != .requiresApproval else {
+            throw DesktopError.message("请在系统设置中启用 OpenList Mac 后台项目。")
+        }
+        guard let registrationID = helperRegistrationID else {
+            throw DesktopError.message("App 中缺少后台助手或其配置，请重新安装 OpenList Mac。")
+        }
+        if background.status == .enabled {
+            if let reply = try? await AgentCall.perform(.init(.status), timeout: 5) {
+                // An older helper can continue supervising a running service or mounted volumes.
+                if reply.error != nil || reply.status.mode == "后台运行中"
+                    || reply.status.mounts.values.contains(where: \.mounted)
+                    || UserDefaults.standard.string(forKey: helperRegistrationKey) == registrationID { return }
+                try await requireAgentSuccess(.init(.stop))
+            } else if try helperIsRunning(Locations.service) {
+                // A running helper may be busy. The request itself allows more time to complete.
+                return
+            }
+            try await background.unregister()
+        }
+        try background.register()
+        guard background.status == .enabled else {
+            throw DesktopError.message("请在系统设置中启用 OpenList Mac 后台项目。")
+        }
+        let ready = try await AgentCall.perform(.init(.status), timeout: 10)
+        if let message = ready.error { throw DesktopError.message(message) }
+        UserDefaults.standard.set(registrationID, forKey: helperRegistrationKey)
     }
 
     private func helperIsRunning(_ name: String) throws -> Bool {
@@ -245,13 +278,10 @@ final class AppModel: ObservableObject {
         acting = true
         defer { acting = false }
         let services = [Locations.service] + Locations.previousServices
-        for service in services {
-            let registration = SMAppService.agent(plistName: service + ".plist")
-            if try registration.status == .enabled || helperIsRunning(service) {
-                let reply = try await AgentCall.perform(.init(.stop), timeout: 90, service: service)
-                status = reply.status
-                if let message = reply.error { throw DesktopError.message(message) }
-            }
+        for service in services where try helperIsRunning(service) {
+            let reply = try await AgentCall.perform(.init(.stop), timeout: 90, service: service)
+            status = reply.status
+            if let message = reply.error { throw DesktopError.message(message) }
         }
     }
 
@@ -375,25 +405,13 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func command(_ request: AgentRequest) async {
+    func command(_ request: AgentRequest, openApprovalSettings: Bool = true) async {
         guard !acting else { return }
         acting = true
         defer { acting = false }
         do {
-            if !previousHelpers.isEmpty { try await upgradeHelper() }
-            updateHelper()
-            if !helperEnabled {
-                if helperApproval {
-                    SMAppService.openSystemSettingsLoginItems()
-                    throw DesktopError.message("请在系统设置中启用 OpenList Mac 后台项目。")
-                }
-                try background.register()
-                updateHelper()
-                if helperApproval {
-                    SMAppService.openSystemSettingsLoginItems()
-                    throw DesktopError.message("请在系统设置中启用 OpenList Mac 后台项目。")
-                }
-            }
+            if previousHelpers.isEmpty { try await prepareCurrentHelper() }
+            else { try await upgradeHelper() }
             let reply = try await AgentCall.perform(request, timeout: 90)
             let wasAvailable = available
             let oldURL = baseURL
@@ -404,7 +422,10 @@ final class AppModel: ObservableObject {
                 loadFiles()
             }
             if let message = reply.error { throw DesktopError.message(message) }
-        } catch { self.error = error.localizedDescription }
+        } catch {
+            if helperApproval, openApprovalSettings { openBackgroundSettings() }
+            self.error = error.localizedDescription
+        }
     }
 
     func save(_ updated: Preferences) async {
