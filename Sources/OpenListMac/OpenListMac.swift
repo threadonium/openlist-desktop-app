@@ -27,7 +27,7 @@ struct OpenListMac: App {
 
     var body: some Scene {
         Window("OpenList Mac", id: "main") {
-            DesktopWindow(model: model)
+            DesktopWindow(model: model) { delegate.openWindow = $0 }
         }
         .defaultSize(width: 1080, height: 710)
         .windowResizability(.contentMinSize)
@@ -55,10 +55,39 @@ struct OpenListMac: App {
 private final class DesktopAppDelegate: NSObject, NSApplicationDelegate {
     let model = AppModel()
     let updates = AppUpdates()
+    var openWindow: OpenWindowAction?
     private var terminating = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(windowWillClose(_:)), name: NSWindow.willCloseNotification, object: nil)
+        center.addObserver(self, selector: #selector(windowDidBecomeMain(_:)), name: NSWindow.didBecomeMainNotification, object: nil)
         updates.start()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        guard let openWindow else { return true }
+        presentDesktopWindow { openWindow(id: "main") }
+        return false
+    }
+
+    @objc private func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window.styleMask.contains(.titled) else { return }
+        // AppKit posts this notification before removing the window from the screen.
+        DispatchQueue.main.async {
+            let hasOpenWindow = NSApp.windows.contains {
+                $0.styleMask.contains(.titled) && ($0.isVisible || $0.isMiniaturized)
+            }
+            if !hasOpenWindow { NSApp.setActivationPolicy(.accessory) }
+        }
+    }
+
+    @objc private func windowDidBecomeMain(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window.styleMask.contains(.titled),
+              NSApp.activationPolicy() != .regular else { return }
+        NSApp.setActivationPolicy(.regular)
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -81,6 +110,13 @@ private final class DesktopAppDelegate: NSObject, NSApplicationDelegate {
         }
         return .terminateLater
     }
+}
+
+@MainActor
+private func presentDesktopWindow(_ open: () -> Void) {
+    if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
+    open()
+    NSApp.activate()
 }
 
 private struct CheckForUpdatesButton: View {
@@ -107,8 +143,7 @@ struct DesktopMenu: View {
     var body: some View {
         Text(model.status.mode)
         Button("打开 OpenList Mac") {
-            openWindow(id: "main")
-            NSApp.activate(ignoringOtherApps: true)
+            presentDesktopWindow { openWindow(id: "main") }
         }
         Button("启动服务") { Task { await model.command(.init(.start)) } }.disabled(model.available || model.acting)
         Button("停止服务") { Task { await model.command(.init(.stop)) } }
@@ -122,13 +157,15 @@ struct DesktopMenu: View {
             }
         }
         Divider()
-        Button("设置…") { openSettings(); NSApp.activate(ignoringOtherApps: true) }
+        Button("设置…") { presentDesktopWindow { openSettings() } }
         Button("退出 OpenList Mac") { NSApp.terminate(nil) }.keyboardShortcut("q")
     }
 }
 
 struct DesktopWindow: View {
     @ObservedObject var model: AppModel
+    let registerReopen: (OpenWindowAction) -> Void
+    @Environment(\.openWindow) private var openWindow
     @ViewState private var page: DesktopPage?
     @ViewState private var initialPageSet = false
     @ViewState private var mountDraft: MountDraft?
@@ -202,6 +239,7 @@ struct DesktopWindow: View {
             }
         }
         .frame(minWidth: 790, minHeight: 500)
+        .onAppear { registerReopen(openWindow) }
         .task {
             guard !initialPageSet else { return }
             page = model.preferences.overviewFirst ? .overview : .files
