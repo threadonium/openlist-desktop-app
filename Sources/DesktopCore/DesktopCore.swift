@@ -239,11 +239,13 @@ public enum Secrets {
         return String(data: data, encoding: .utf8)
     }
 
-    public static func remove(_ key: String) {
+    @discardableResult
+    public static func remove(_ key: String) -> Bool {
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
                                     kSecAttrService as String: service,
                                     kSecAttrAccount as String: key]
-        SecItemDelete(query as CFDictionary)
+        let result = SecItemDelete(query as CFDictionary)
+        return result == errSecSuccess || result == errSecItemNotFound
     }
 }
 

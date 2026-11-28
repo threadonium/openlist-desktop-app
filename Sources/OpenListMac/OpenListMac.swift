@@ -21,7 +21,9 @@ enum DesktopPage: String, CaseIterable, Identifiable {
 
 @main
 struct OpenListMac: App {
-    @StateObject private var model = AppModel()
+    @NSApplicationDelegateAdaptor(DesktopAppDelegate.self) private var delegate
+
+    private var model: AppModel { delegate.model }
 
     var body: some Scene {
         Window("OpenList Mac", id: "main") {
@@ -39,12 +41,47 @@ struct OpenListMac: App {
         MenuBarExtra {
             DesktopMenu(model: model)
         } label: {
-            Label("OpenList Mac", systemImage: model.available ? "externaldrive.fill.badge.checkmark" : "externaldrive")
+            DesktopMenuLabel(model: model)
         }
 
         Settings {
             DesktopSettings(model: model).padding(20)
         }
+    }
+}
+
+@MainActor
+private final class DesktopAppDelegate: NSObject, NSApplicationDelegate {
+    let model = AppModel()
+    private var terminating = false
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !terminating else { return .terminateLater }
+        terminating = true
+        Task {
+            do {
+                try await model.prepareToQuit()
+                sender.reply(toApplicationShouldTerminate: true)
+            } catch {
+                terminating = false
+                sender.reply(toApplicationShouldTerminate: false)
+                let alert = NSAlert()
+                alert.messageText = "暂时无法退出 OpenList Mac"
+                alert.informativeText = error.localizedDescription
+                alert.addButton(withTitle: "好")
+                sender.activate(ignoringOtherApps: true)
+                alert.runModal()
+            }
+        }
+        return .terminateLater
+    }
+}
+
+private struct DesktopMenuLabel: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        Label("OpenList Mac", systemImage: model.available ? "externaldrive.fill.badge.checkmark" : "externaldrive")
     }
 }
 
@@ -210,7 +247,7 @@ struct LoginSheet: View {
     @ViewState private var username = ""
     @ViewState private var password = ""
     @ViewState private var otp = ""
-    @ViewState private var remember = true
+    @ViewState private var remember = false
     @ViewState private var busy = false
     @ViewState private var error: String?
     @ViewState private var showOTP = false
@@ -224,7 +261,7 @@ struct LoginSheet: View {
                 TextField("用户名", text: $username)
                 SecureField("密码", text: $password)
                 if showOTP { TextField("双因素验证码", text: $otp) }
-                Toggle("在钥匙串中保留登录", isOn: $remember)
+                Toggle("保存登录状态", isOn: $remember)
             }
             if let error { Text(error).foregroundStyle(.red).font(.callout) }
             HStack {
@@ -247,6 +284,7 @@ struct LoginSheet: View {
             }
         }
         .padding(24).frame(width: 390)
+        .onAppear { remember = model.rememberLogin }
     }
 }
 
@@ -263,6 +301,17 @@ struct DesktopSettings: View {
                 }
                 Toggle("打开 App 时启动 OpenList", isOn: $draft.startOnOpen)
                 Toggle("登录 macOS 时在后台启动 OpenList", isOn: $draft.startOnLogin)
+            }
+            Section("退出和登录") {
+                Picker("退出 App 时", selection: Binding(get: { model.quitBehavior }, set: model.setQuitBehavior)) {
+                    Text("卸载 Finder 挂载并停止 OpenList").tag(QuitBehavior.stopServices)
+                    Text("保留 OpenList 和 Finder 挂载").tag(QuitBehavior.keepRunning)
+                }
+                Text("同步退出适用于由 App 管理的 OpenList 服务。")
+                    .font(.caption).foregroundStyle(.secondary)
+                Toggle("保存登录状态", isOn: Binding(get: { model.rememberLogin }, set: model.setRememberLogin))
+                Text("使用原生登录一次，文件和高级管理会共用登录状态。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("本机安装") {
                 pathPicker("OpenList", value: $draft.openlist, detected: draft.openlistPath, directory: false)
@@ -282,7 +331,7 @@ struct DesktopSettings: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 545, height: 370)
+        .frame(width: 545, height: 475)
         .onAppear { draft = model.preferences }
     }
 

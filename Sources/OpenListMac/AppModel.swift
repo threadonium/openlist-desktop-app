@@ -4,6 +4,18 @@ import DesktopCore
 import Foundation
 import ServiceManagement
 
+enum QuitBehavior: String {
+    case stopServices, keepRunning
+}
+
+private struct SavedLogin: Codable {
+    static let key = "desktop-login"
+    let server: URL
+    let username: String
+    let passwordHash: String?
+    var token: String
+}
+
 private final class AgentCall {
     private let lock = NSLock()
     private var completion: ((Result<AgentReply, Error>) -> Void)?
@@ -78,17 +90,22 @@ final class AppModel: ObservableObject {
     @Published private(set) var loadingFiles = false
     @Published private(set) var loadingStorages = false
     @Published private(set) var acting = false
+    @Published private(set) var quitBehavior = UserDefaults.standard.string(forKey: "quitBehavior")
+        .flatMap(QuitBehavior.init(rawValue:)) ?? .stopServices
+    @Published private(set) var rememberLogin = UserDefaults.standard.bool(forKey: "rememberLogin")
+    @Published private(set) var webSession = WebSession()
     @Published var error: String?
     @Published var fileError: String?
     @Published var storageError: String?
     @Published var webRoute = "@manage"
     @Published var showLogin = false
-    private var token = ""
+    private var session: SavedLogin?
+    private var restoringAccount = false
     private var fileTask: Task<Void, Never>?
     private var storageTask: Task<Void, Never>?
     private let background = SMAppService.agent(plistName: Locations.plist)
 
-    var api: OpenListAPI? { baseURL.map { OpenListAPI(base: $0, token: token) } }
+    var api: OpenListAPI? { baseURL.map { OpenListAPI(base: $0, token: session?.token ?? "") } }
     var available: Bool { status.mode != "离线" }
 
     func canWrite(_ path: String) -> Bool {
@@ -101,7 +118,6 @@ final class AppModel: ObservableObject {
     }
 
     init() {
-        Secrets.disableSystemPrompts()
         reloadPreferences()
         Task { [weak self] in
             await self?.launch()
@@ -112,8 +128,6 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private var tokenKey: String { "session-" + (baseURL?.absoluteString ?? "") }
-
     private func reloadPreferences() {
         do {
             preferences = try Preferences.load()
@@ -122,15 +136,13 @@ final class AppModel: ObservableObject {
             if changed {
                 fileTask?.cancel()
                 storageTask?.cancel()
-                account = nil
+                setSession(nil)
                 items = []
                 storages = []
                 path = "/"
-                token = ""
             }
             baseURL = config.baseURL
             serverFields = config.fields
-            if changed { token = Secrets.read(tokenKey) ?? "" }
         } catch {
             self.error = error.localizedDescription
         }
@@ -219,9 +231,29 @@ final class AppModel: ObservableObject {
         if let message = reply.error { throw DesktopError.message(message) }
     }
 
+    func prepareToQuit() async throws {
+        guard !transferring.contains(where: { $0.status == "进行中" }) else {
+            throw DesktopError.message("文件传输仍在进行，请等待完成后再退出。")
+        }
+        guard quitBehavior == .stopServices else { return }
+        guard !acting else { throw DesktopError.message("后台助手正在处理操作，请稍后再退出。") }
+        acting = true
+        defer { acting = false }
+        let services = [Locations.service] + Locations.previousServices
+        for service in services {
+            let registration = SMAppService.agent(plistName: service + ".plist")
+            if try registration.status == .enabled || helperIsRunning(service) {
+                let reply = try await AgentCall.perform(.init(.stop), timeout: 90, service: service)
+                status = reply.status
+                if let message = reply.error { throw DesktopError.message(message) }
+            }
+        }
+    }
+
     private func poll() async {
         guard !acting else { return }
         let wasAvailable = available
+        let oldURL = baseURL
         updateHelper()
         if helperEnabled, let reply = try? await AgentCall.perform(.init(.status), timeout: 5) {
             status = reply.status
@@ -230,7 +262,7 @@ final class AppModel: ObservableObject {
             let online = await api?.ping() ?? false
             status = AgentStatus(mode: online ? "已连接 · 外部实例" : "离线")
         }
-        if available, !wasAvailable {
+        if available, !wasAvailable || oldURL != baseURL {
             await restoreAccount()
             loadFiles()
         }
@@ -290,39 +322,106 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func restoreAccount() async {
-        guard !token.isEmpty, let api else { return }
-        do {
-            account = try await api.value("me", as: Account.self)
-        } catch { checkSession(error) }
+    func setQuitBehavior(_ value: QuitBehavior) {
+        UserDefaults.standard.set(value.rawValue, forKey: "quitBehavior")
+        quitBehavior = value
     }
 
-    private func checkSession(_ error: Error) {
-        if let code = (error as? APIError)?.code, code == 401 {
-            clearSession()
+    func setRememberLogin(_ value: Bool) {
+        do { try updateRememberLogin(value, storing: session) }
+        catch { self.error = error.localizedDescription }
+    }
+
+    private func updateRememberLogin(_ value: Bool, storing login: SavedLogin?) throws {
+        if value, let login {
+            let data = try JSONEncoder().encode(login)
+            try Secrets.save(String(decoding: data, as: UTF8.self), key: SavedLogin.key)
+        }
+        UserDefaults.standard.set(value, forKey: "rememberLogin")
+        rememberLogin = value
+        if !value, !Secrets.remove(SavedLogin.key) {
+            throw DesktopError.message("无法从钥匙串删除已保存的登录。")
         }
     }
 
-    private func clearSession() {
-        Secrets.remove(tokenKey)
-        token = ""
-        account = nil
-        storages = []
+    private func restoreAccount() async {
+        guard !restoringAccount, let baseURL else { return }
+        var restored = session
+        if restored == nil, rememberLogin, let saved = Secrets.read(SavedLogin.key) {
+            restored = try? JSONDecoder().decode(SavedLogin.self, from: Data(saved.utf8))
+        }
+        guard var login = restored, login.server == baseURL else { return }
+        restoringAccount = true
+        defer { restoringAccount = false }
+        let revision = webSession.id
+        let user: Account
+        var renewed = false
+        do {
+            do {
+                user = try await OpenListAPI(base: baseURL, token: login.token).value("me", as: Account.self)
+            } catch {
+                guard (error as? APIError)?.code == 401, rememberLogin, let hash = login.passwordHash else {
+                    throw error
+                }
+                guard webSession.id == revision else { return }
+                login.token = try await OpenListAPI(base: baseURL).login(username: login.username, passwordHash: hash)
+                user = try await OpenListAPI(base: baseURL, token: login.token).value("me", as: Account.self)
+                renewed = true
+            }
+        } catch {
+            guard webSession.id == revision else { return }
+            if let code = (error as? APIError)?.code, code == 401 || code == 402 {
+                if rememberLogin { Secrets.remove(SavedLogin.key) }
+                setSession(nil)
+            }
+            return
+        }
+        guard webSession.id == revision, session != nil || rememberLogin else { return }
+        setSession(login, user: user)
+        if renewed, rememberLogin { setRememberLogin(true) }
+    }
+
+    private func checkSession(_ error: Error, api used: OpenListAPI) {
+        guard (error as? APIError)?.code == 401, !used.token.isEmpty,
+              used.base == api?.base, used.token == api?.token, !restoringAccount else { return }
+        Task {
+            await restoreAccount()
+            if api?.token != used.token {
+                loadFiles()
+                loadStorages()
+            }
+        }
+    }
+
+    private func setSession(_ login: SavedLogin?, user: Account? = nil) {
+        if webSession.token != (login?.token ?? "") || login == nil {
+            webSession = WebSession(token: login?.token ?? "")
+        }
+        if account?.username != user?.username { storages = [] }
+        session = login
+        account = user
     }
 
     func signOut() {
-        clearSession()
+        fileTask?.cancel()
+        storageTask?.cancel()
+        if !Secrets.remove(SavedLogin.key) { setRememberLogin(false) }
+        setSession(nil)
+        items = []
         go("/")
     }
 
     func login(_ username: String, _ password: String, _ otp: String, remember: Bool) async throws {
         guard let api = api else { throw DesktopError.message("OpenList 地址不可用。") }
-        let authenticated = try await api.login(username: username, password: password, otp: otp)
+        let hash = OpenListAPI.hashPassword(password)
+        let authenticated = try await api.login(username: username, passwordHash: hash, otp: otp)
         let user = try await OpenListAPI(base: api.base, token: authenticated).value("me", as: Account.self)
-        if remember { try Secrets.save(authenticated, key: tokenKey) }
-        else { Secrets.remove(tokenKey) }
-        token = authenticated
-        account = user
+        guard baseURL == api.base else { throw DesktopError.message("OpenList 地址已经变化，请重新登录。") }
+        let login = SavedLogin(server: api.base, username: username, passwordHash: otp.isEmpty ? hash : nil,
+                               token: authenticated)
+        do { try updateRememberLogin(remember, storing: login) }
+        catch { self.error = error.localizedDescription }
+        setSession(login, user: user)
         showLogin = false
         go("/")
         loadStorages()
@@ -350,7 +449,7 @@ final class AppModel: ObservableObject {
                 if !Task.isCancelled { items = target }
             } catch {
                 if !Task.isCancelled {
-                    checkSession(error)
+                    checkSession(error, api: api)
                     fileError = error.localizedDescription
                 }
             }
@@ -369,7 +468,7 @@ final class AppModel: ObservableObject {
                 if !Task.isCancelled { storages = records }
             } catch {
                 if !Task.isCancelled {
-                    checkSession(error)
+                    checkSession(error, api: api)
                     storageError = error.localizedDescription
                 }
             }
@@ -408,7 +507,7 @@ final class AppModel: ObservableObject {
             }
             loadFiles(force: true)
         } catch {
-            checkSession(error)
+            checkSession(error, api: api)
             self.error = error.localizedDescription
         }
     }
@@ -426,7 +525,7 @@ final class AppModel: ObservableObject {
                 try await api.upload(file, into: target, progress: progress(transfer))
                 finish(transfer, state: "已上传")
             } catch {
-                checkSession(error)
+                checkSession(error, api: api)
                 finish(transfer, state: "失败")
                 self.error = error.localizedDescription
             }
@@ -454,7 +553,7 @@ final class AppModel: ObservableObject {
             finish(transfer, state: "已下载")
             if preview { PreviewPanel.shared.show(destination) }
         } catch {
-            checkSession(error)
+            checkSession(error, api: api)
             finish(transfer, state: "失败")
             self.error = error.localizedDescription
             if preview { try? FileManager.default.removeItem(at: destination.deletingLastPathComponent()) }
@@ -493,7 +592,7 @@ final class AppModel: ObservableObject {
             loadStorages()
             loadFiles(force: true)
         } catch {
-            checkSession(error)
+            checkSession(error, api: api)
             self.error = error.localizedDescription
         }
     }

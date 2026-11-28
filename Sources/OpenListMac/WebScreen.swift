@@ -2,6 +2,32 @@ import AppKit
 import SwiftUI
 import WebKit
 
+@MainActor
+struct WebSession {
+    let id = UUID()
+    var token = ""
+    let dataStore = WKWebsiteDataStore.nonPersistent()
+
+    func bootstrapScript(for base: URL) -> WKUserScript? {
+        guard !token.isEmpty, let data = try? JSONEncoder().encode([base.absoluteString, token]) else { return nil }
+        let arguments = String(decoding: data, as: UTF8.self)
+        let script = #"""
+            (() => {
+                const [address, token] = \#(arguments);
+                const base = new URL(address);
+                const root = base.pathname.replace(/\/+$/, "");
+                if (location.origin !== base.origin ||
+                    (root && location.pathname !== root && !location.pathname.startsWith(root + "/"))) return;
+                const key = "openlist-mac-session-initialized";
+                if (localStorage.getItem(key)) return;
+                localStorage.setItem("token", token);
+                localStorage.setItem(key, "1");
+            })();
+            """#
+        return WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+    }
+}
+
 struct WebScreen: View {
     @ObservedObject var model: AppModel
     @ViewState private var reload = 0
@@ -15,6 +41,9 @@ struct WebScreen: View {
         VStack(spacing: 0) {
             PageHeading(title: "高级管理", detail: model.baseURL?.absoluteString) {
                 if loading { ProgressView().controlSize(.small) }
+                if model.available, model.account == nil {
+                    Button("登录") { model.showLogin = true }
+                }
                 Button("主页") { model.webRoute = ""; navigation += 1 }.disabled(!model.available)
                 Button("管理") { model.webRoute = "@manage"; navigation += 1 }.disabled(!model.available)
                 Button { reload += 1 } label: { Label("刷新", systemImage: "arrow.clockwise") }
@@ -28,8 +57,10 @@ struct WebScreen: View {
                 Text(pageError).font(.callout).foregroundStyle(.secondary)
                     .padding(10).frame(maxWidth: .infinity, alignment: .leading)
             }
-            if model.available, let url {
-                EmbeddedOpenList(url: url, navigation: navigation, revision: reload, loading: $loading, error: $pageError)
+            if model.available, let base = model.baseURL, let url {
+                EmbeddedOpenList(url: url, base: base, session: model.webSession, navigation: navigation,
+                                 revision: reload, loading: $loading, error: $pageError)
+                    .id(model.webSession.id)
             } else {
                 ContentUnavailableView("OpenList 离线", systemImage: "wifi.slash")
             }
@@ -39,6 +70,8 @@ struct WebScreen: View {
 
 private struct EmbeddedOpenList: NSViewRepresentable {
     let url: URL
+    let base: URL
+    let session: WebSession
     let navigation: Int
     let revision: Int
     @Binding var loading: Bool
@@ -48,7 +81,10 @@ private struct EmbeddedOpenList: NSViewRepresentable {
 
     func makeNSView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .default()
+        configuration.websiteDataStore = session.dataStore
+        if let script = session.bootstrapScript(for: base) {
+            configuration.userContentController.addUserScript(script)
+        }
         let view = WKWebView(frame: .zero, configuration: configuration)
         view.navigationDelegate = context.coordinator
         view.uiDelegate = context.coordinator

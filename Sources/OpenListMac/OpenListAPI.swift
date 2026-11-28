@@ -195,11 +195,14 @@ struct OpenListAPI {
         return (response as? HTTPURLResponse)?.statusCode == 200 && data == Data("pong".utf8)
     }
 
-    func login(username: String, password: String, otp: String) async throws -> String {
-        let hashed = SHA256.hash(data: Data((password + "-https://github.com/alist-org/alist").utf8))
+    static func hashPassword(_ password: String) -> String {
+        SHA256.hash(data: Data((password + "-https://github.com/alist-org/alist").utf8))
             .map { String(format: "%02x", $0) }.joined()
+    }
+
+    func login(username: String, passwordHash: String, otp: String = "") async throws -> String {
         return try await value("auth/login/hash", as: Login.self, body: [
-            "username": .string(username), "password": .string(hashed), "otp_code": .string(otp)
+            "username": .string(username), "password": .string(passwordHash), "otp_code": .string(otp)
         ]).token
     }
 
