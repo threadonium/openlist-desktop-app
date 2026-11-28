@@ -1,8 +1,10 @@
 import Darwin
 import DesktopCore
 import Foundation
+import OSLog
 
 private let files = FileManager.default
+private let startupLog = Logger(subsystem: "local.openlist.mac", category: "OpenList startup")
 
 private struct CommandResult {
     let status: Int32
@@ -57,11 +59,11 @@ private func spawn(_ executable: String, _ arguments: [String], log: URL,
 }
 
 private func waitFor(_ seconds: Double, until predicate: () -> Bool) -> Bool {
-    let end = Date().addingTimeInterval(seconds)
+    let end = ProcessInfo.processInfo.systemUptime + seconds
     repeat {
         if predicate() { return true }
         Thread.sleep(forTimeInterval: 0.2)
-    } while Date() < end
+    } while ProcessInfo.processInfo.systemUptime < end
     return false
 }
 
@@ -287,28 +289,60 @@ private final class Supervisor {
         if healthy(base) {
             throw DesktopError.message("这个端口上已运行 OpenList。可直接访问，或选择接管。")
         }
-        let occupied = try run("/usr/sbin/lsof", ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN", "-t"])
-        guard occupied.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw DesktopError.message("端口 \(port) 已被占用。")
-        }
-        if !files.fileExists(atPath: config.url.path) {
-            try files.createDirectory(at: prefs.dataURL, withIntermediateDirectories: true,
-                                      attributes: [.posixPermissions: 0o700])
-            try config.data().write(to: config.url, options: .atomic)
-        }
-        let process = try spawn(prefs.openlistPath, [
-            "server", "--data", prefs.dataURL.path, "--config", config.url.path, "--log-std"
-        ], log: Locations.logs.appendingPathComponent("OpenList.log"), directory: prefs.dataURL)
-        server = process
-        guard waitFor(8, until: { !process.isRunning || healthy(base) }), process.isRunning, healthy(base) else {
-            if process.isRunning { process.terminate() }
+        do {
+            try launchOpenList(prefs, config: config, base: base, port: port)
+        } catch {
             desiredServer = false
-            throw DesktopError.message("OpenList 启动失败。请查看服务日志。")
+            lastFailure = error.localizedDescription
+            startupLog.error("\(error.localizedDescription, privacy: .public)")
+            throw error
         }
         desiredServer = true
         lastFailure = nil
         let restoreIDs = Set(restoring.map(\.id))
         restoreMounts(prefs.profiles.filter { $0.automatic || restoreIDs.contains($0.id) }, prefs)
+    }
+
+    private func launchOpenList(_ prefs: Preferences, config: ServerConfig, base: URL, port: Int) throws {
+        let deadline = ProcessInfo.processInfo.systemUptime + 30
+        var exitMessage = ""
+        for attempt in 1...2 {
+            let occupied = try run("/usr/sbin/lsof", ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN", "-t"])
+            guard occupied.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw DesktopError.message("端口 \(port) 已被占用。")
+            }
+            if !files.fileExists(atPath: config.url.path) {
+                try files.createDirectory(at: prefs.dataURL, withIntermediateDirectories: true,
+                                          attributes: [.posixPermissions: 0o700])
+                try config.data().write(to: config.url, options: .atomic)
+            }
+            let process = try spawn(prefs.openlistPath, [
+                "server", "--data", prefs.dataURL.path, "--config", config.url.path, "--log-std"
+            ], log: Locations.logs.appendingPathComponent("OpenList.log"), directory: prefs.dataURL)
+            server = process
+            startupLog.info("Started OpenList PID \(process.processIdentifier), attempt \(attempt)")
+            let remaining = max(0, deadline - ProcessInfo.processInfo.systemUptime)
+            let finished = waitFor(remaining, until: { !process.isRunning || healthy(base) })
+            if finished, process.isRunning { return }
+            if process.isRunning {
+                process.terminate()
+                guard waitFor(5, until: { !process.isRunning }) else {
+                    throw DesktopError.message("OpenList 启动超时，进程仍在退出。")
+                }
+                server = nil
+                throw DesktopError.message("OpenList 在 30 秒内未响应健康检查。请查看服务日志。")
+            }
+            server = nil
+            let reason = process.terminationReason == .uncaughtSignal ? "信号" : "退出码"
+            exitMessage = "OpenList 在就绪前退出（\(reason) \(process.terminationStatus)）。请查看服务日志。"
+            startupLog.notice("\(exitMessage, privacy: .public)")
+            if attempt == 1 {
+                // Retry a premature exit once, within the same startup budget.
+                guard deadline - ProcessInfo.processInfo.systemUptime > 1 else { break }
+                Thread.sleep(forTimeInterval: 1)
+            }
+        }
+        throw DesktopError.message(exitMessage)
     }
 
     private func restoreMounts(_ profiles: [MountProfile], _ prefs: Preferences) {
