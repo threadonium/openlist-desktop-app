@@ -37,12 +37,20 @@ swift -module-cache-path "$CLANG_MODULE_CACHE_PATH" Packaging/make-icon.swift "$
 identity="${OPENLIST_MAC_SIGN_IDENTITY:--}"
 codesign --force --sign "$identity" --identifier local.openlist.mac.background "$contents/MacOS/OpenListAgent"
 agent_digest="$(shasum -a 256 "$contents/MacOS/OpenListAgent" | awk '{ print $1 }')"
-# Changing the launch configuration lets Service Management refresh its saved code requirement.
-/usr/libexec/PlistBuddy \
-    -c 'Add :ProgramArguments array' \
-    -c 'Add :ProgramArguments:0 string Contents/MacOS/OpenListAgent' \
-    -c "Add :ProgramArguments:1 string --registration-id=$agent_digest" \
-    "$contents/Library/LaunchAgents/local.openlist.mac.background.mounts.plist"
+app_build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$contents/Info.plist")"
+[[ "$app_build" =~ ^[1-9][0-9]*$ && "$app_build" -ge 9 ]]
+# Use a new launchd label for each release. Retain prior plists for SMAppService.unregister().
+for ((build_number = 9; build_number <= app_build; build_number++)); do
+    agent_label="local.openlist.mac.background.build-$build_number"
+    agent_plist="$contents/Library/LaunchAgents/$agent_label.plist"
+    cp Packaging/local.openlist.mac.background.mounts.plist "$agent_plist"
+    /usr/libexec/PlistBuddy \
+        -c "Set :Label $agent_label" \
+        -c 'Add :ProgramArguments array' \
+        -c 'Add :ProgramArguments:0 string Contents/MacOS/OpenListAgent' \
+        -c "Add :ProgramArguments:1 string --registration-id=$agent_digest" \
+        "$agent_plist"
+done
 plutil -lint "$contents/Info.plist" "$contents/Library/LaunchAgents/"*.plist
 codesign --force --sign "$identity" "$bundle"
 codesign --verify --deep --strict "$bundle"

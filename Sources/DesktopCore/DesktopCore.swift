@@ -11,8 +11,22 @@ public enum DesktopError: LocalizedError {
 
 public enum Locations {
     public static let service = "local.openlist.mac.background.mounts"
-    public static let previousServices = ["local.openlist.mac.background", "local.openlist.mac.background.v2"]
-    public static let plist = service + ".plist"
+    private static let versionedAgentPrefix = "local.openlist.mac.background.build-"
+    public static let agentLabel = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)
+        .map { versionedAgentPrefix + $0 } ?? service
+    public static let plist = agentLabel + ".plist"
+    public static let previousAgentLabels: [String] = {
+        let bundledAgents = Bundle.main.bundleURL.appendingPathComponent("Contents/Library/LaunchAgents")
+        let files = (try? FileManager.default.contentsOfDirectory(at: bundledAgents, includingPropertiesForKeys: nil)) ?? []
+        let versioned = files.filter { $0.pathExtension == "plist" }
+            .map { $0.deletingPathExtension().lastPathComponent }
+            .filter { $0.hasPrefix(versionedAgentPrefix) && $0 != agentLabel }
+        return ["local.openlist.mac.background", "local.openlist.mac.background.v2", service] + versioned.sorted()
+    }()
+
+    public static func machService(forAgent label: String) -> String {
+        label.hasPrefix(versionedAgentPrefix) ? service : label
+    }
     public static let userHome = FileManager.default.homeDirectoryForCurrentUser
     public static let home = ProcessInfo.processInfo.environment["OPENLIST_MAC_HOME"].map {
         URL(fileURLWithPath: $0, isDirectory: true)

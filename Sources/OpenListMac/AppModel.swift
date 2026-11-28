@@ -183,7 +183,7 @@ final class AppModel: ObservableObject {
     }
 
     private var previousHelpers: [(name: String, service: SMAppService)] {
-        Locations.previousServices.compactMap { name in
+        Locations.previousAgentLabels.compactMap { name in
             let service = SMAppService.agent(plistName: name + ".plist")
             guard service.status == .enabled || service.status == .requiresApproval else { return nil }
             return (name, service)
@@ -195,10 +195,12 @@ final class AppModel: ObservableObject {
         var managedServerWasRunning = false
         var previousUnavailable = false
         for previous in previousHelpers {
-            if let current = try? await AgentCall.perform(.init(.status), timeout: 5, service: previous.name).status {
+            let machService = Locations.machService(forAgent: previous.name)
+            if try helperIsRunning(previous.name),
+               let current = try? await AgentCall.perform(.init(.status), timeout: 5, service: machService).status {
                 mounted.formUnion(current.mounts.filter { $0.value.mounted }.keys)
                 managedServerWasRunning = managedServerWasRunning || current.mode == "后台运行中"
-                try await requireAgentSuccess(.init(.stop), service: previous.name)
+                try await requireAgentSuccess(.init(.stop), service: machService)
             } else {
                 guard try !helperIsRunning(previous.name) else {
                     throw DesktopError.message("旧版后台助手还在运行，暂时无法确认文件已写回。请稍后重试。")
@@ -234,7 +236,7 @@ final class AppModel: ObservableObject {
                     || reply.status.mounts.values.contains(where: \.mounted)
                     || UserDefaults.standard.string(forKey: helperRegistrationKey) == registrationID { return }
                 try await requireAgentSuccess(.init(.stop))
-            } else if try helperIsRunning(Locations.service) {
+            } else if try helperIsRunning(Locations.agentLabel) {
                 // A running helper may be busy. The request itself allows more time to complete.
                 return
             }
@@ -277,9 +279,9 @@ final class AppModel: ObservableObject {
         guard quitBehavior == .stopServices else { return }
         acting = true
         defer { acting = false }
-        let services = [Locations.service] + Locations.previousServices
+        let services = [Locations.agentLabel] + Locations.previousAgentLabels
         for service in services where try helperIsRunning(service) {
-            let reply = try await AgentCall.perform(.init(.stop), timeout: 90, service: service)
+            let reply = try await AgentCall.perform(.init(.stop), timeout: 90, service: Locations.machService(forAgent: service))
             status = reply.status
             if let message = reply.error { throw DesktopError.message(message) }
         }
@@ -343,7 +345,7 @@ final class AppModel: ObservableObject {
 
     private func pauseForDependencyUpgrade(_ dependency: AppDependency) async throws -> AgentStatus? {
         guard previousHelpers.isEmpty else { throw DesktopError.message("旧版后台助手仍在运行，请先完成助手迁移。") }
-        let hasHelper = try background.status == .enabled || helperIsRunning(Locations.service)
+        let hasHelper = try background.status == .enabled || helperIsRunning(Locations.agentLabel)
         if hasHelper {
             try await applyDependencyAgentRequest(.init(.status))
         } else {
