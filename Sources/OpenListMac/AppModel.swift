@@ -141,6 +141,7 @@ final class AppModel: ObservableObject {
     private var downloadingPreviews: Set<URL> = []
     private var clearingPreviews = false
     private var nextPreviewSweep = Date.distantPast
+    private var serviceStopRevision = UUID()
     private let credentials = LocalCredentials()
     private let background = SMAppService.agent(plistName: Locations.plist)
     private let helperRegistrationKey = "backgroundHelperRegistration"
@@ -464,6 +465,10 @@ final class AppModel: ObservableObject {
         let wasAvailable = available
         let oldURL = baseURL
         status = reply.status
+        if request.action == .forceStop, reply.status.canForceStop == false, !available {
+            serviceStopRevision = UUID()
+            finderQueues = [:]
+        }
         reloadPreferences()
         if available, !wasAvailable || oldURL != baseURL {
             await restoreAccount()
@@ -849,10 +854,11 @@ final class AppModel: ObservableObject {
 
     private func watchTasks(_ initial: [RemoteFileTask], operation: FileOperation, transfer: UUID,
                             selection: CloudSelection, destination: String) {
+        let revision = serviceStopRevision
         Task { [weak self] in
             var tasks = initial
             let terminal = [2, 4, 7]
-            while let self, self.isCurrent(selection) {
+            while let self, self.serviceStopRevision == revision, self.isCurrent(selection) {
                 if tasks.allSatisfy({ terminal.contains($0.state) }) {
                     if let failure = tasks.first(where: { $0.state == 7 }) {
                         self.finish(transfer, phase: .failed, detail: failure.error)
@@ -871,7 +877,7 @@ final class AppModel: ObservableObject {
                         ? reports.reduce(0, +) / Double(tasks.count) / 100 : nil
                 }
                 try? await Task.sleep(for: .seconds(2))
-                guard self.isCurrent(selection), let api = self.api else { break }
+                guard self.serviceStopRevision == revision, self.isCurrent(selection), let api = self.api else { break }
                 for index in tasks.indices where !terminal.contains(tasks[index].state) {
                     do {
                         if let updated = try await api.fileTaskInfo(tasks[index].id, operation: operation) { tasks[index] = updated }
@@ -881,7 +887,9 @@ final class AppModel: ObservableObject {
                     } catch { self.checkSession(error, api: api) }
                 }
             }
-            self?.finish(transfer, phase: .cancelled, detail: "登录状态已变化，请在高级管理中查看后续进度。")
+            guard let self else { return }
+            self.finish(transfer, phase: .cancelled, detail: self.serviceStopRevision == revision
+                        ? "登录状态已变化，请在高级管理中查看后续进度。" : "OpenList 已强制停止。")
         }
     }
 

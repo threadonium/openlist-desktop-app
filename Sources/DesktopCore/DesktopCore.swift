@@ -238,7 +238,7 @@ public struct ServerConfig {
 
 public struct AgentRequest: Codable {
     public enum Action: String, Codable {
-        case status, opened, start, stop, restart, takeOver, saveConfig, savePreferences
+        case status, opened, start, stop, forceStop, restart, takeOver, saveConfig, savePreferences
         case mount, unmount, forceUnmount, saveMount, removeMount, removeMountAndClearCache, clearMountCache, finderQueue
     }
     public var action: Action
@@ -279,10 +279,12 @@ public struct AgentStatus: Codable, Equatable {
     public var mode: String
     public var message: String?
     public var mounts: [UUID: MountStatus]
-    public init(mode: String = "离线", message: String? = nil, mounts: [UUID: MountStatus] = [:]) {
+    public var canForceStop: Bool?
+    public init(mode: String = "离线", message: String? = nil, mounts: [UUID: MountStatus] = [:], canForceStop: Bool? = nil) {
         self.mode = mode
         self.message = message
         self.mounts = mounts
+        self.canForceStop = canForceStop
     }
 }
 

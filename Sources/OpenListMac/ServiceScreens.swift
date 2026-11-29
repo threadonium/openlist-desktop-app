@@ -8,6 +8,7 @@ struct OverviewScreen: View {
     @ViewState private var config = false
     @ViewState private var logs = false
     @ViewState private var takeover = false
+    @ViewState private var confirmForceStop = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -34,10 +35,13 @@ struct OverviewScreen: View {
                                 Button("重启") { action(.restart) }.disabled(model.acting)
                             } else if model.available {
                                 Button("接管服务…") { takeover = true }.buttonStyle(.borderedProminent).disabled(model.acting)
-                            } else {
+                            } else if model.status.canForceStop != true {
                                 Button("启动服务") { action(.start) }
                                     .buttonStyle(.borderedProminent)
                                     .disabled(model.acting || !AppDependency.openlist.isAvailable(in: model.preferences))
+                            }
+                            if model.status.canForceStop ?? (model.status.mode == "后台运行中") {
+                                Button("强制停止…", role: .destructive) { confirmForceStop = true }.disabled(model.acting)
                             }
                         }
                         if let message = model.status.message {
@@ -96,6 +100,12 @@ struct OverviewScreen: View {
         } message: {
             Text("服务将短暂重启，后台助手会沿用当前安装和数据目录。")
         }
+        .alert("强制停止 OpenList？", isPresented: $confirmForceStop) {
+            Button("取消", role: .cancel) {}
+            Button("强制停止", role: .destructive) { action(.forceStop) }
+        } message: {
+            Text("将立即停止 OpenList 并尝试卸载 Finder 挂载。正在执行的任务会中断。磁盘上的缓存会保留，仍在写入的数据可能丢失。")
+        }
     }
 
     private func action(_ action: AgentRequest.Action) {
@@ -153,6 +163,7 @@ struct MountScreen: View {
     let add: () -> Void
     @ViewState private var removal: MountProfile?
     @ViewState private var edit: MountProfile?
+    @ViewState private var forceDetach: MountProfile?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -190,6 +201,14 @@ struct MountScreen: View {
                 Text("将移除「\(profile.name)」在这个 App 中的挂载设置。")
             }
         }
+        .alert("强制卸载挂载？",
+               isPresented: Binding(get: { forceDetach != nil }, set: { if !$0 { forceDetach = nil } }),
+               presenting: forceDetach) { profile in
+            Button("取消", role: .cancel) {}
+            Button("强制卸载", role: .destructive) { act(.forceUnmount, profile) }
+        } message: { profile in
+            Text(String(format: L("将断开「%@」。%@"), profile.name, L(forceUnmountNotice)))
+        }
     }
 
     private func row(_ profile: MountProfile) -> some View {
@@ -219,8 +238,12 @@ struct MountScreen: View {
                 }
                 Menu {
                     Button("挂载设置…") { edit = profile }
+                    if mounted {
+                        Button("强制卸载…", role: .destructive) { forceDetach = profile }
+                    }
                     Button("移除配置…", role: .destructive) { removal = profile }
-                } label: { Image(systemName: "ellipsis.circle") }.fixedSize().disabled(model.acting)
+                } label: { Image(systemName: "ellipsis.circle") }
+                .accessibilityLabel("挂载操作").fixedSize().disabled(model.acting)
             }
         }
     }
@@ -229,6 +252,8 @@ struct MountScreen: View {
         Task { await model.command(.init(action, profile: profile)) }
     }
 }
+
+let forceUnmountNotice = "正在读写此挂载的应用会失去连接。磁盘上的缓存会保留，仍在写入的数据可能丢失。"
 
 struct MountSheet: View {
     @ObservedObject var model: AppModel

@@ -13,7 +13,6 @@ private struct CommandResult {
 
 private struct BusyMount: LocalizedError {
     let message: String
-    let canForce: Bool
 
     var errorDescription: String? { message }
 }
@@ -184,6 +183,8 @@ private final class Supervisor {
                 }
             case .stop:
                 try stop(prefs)
+            case .forceStop:
+                try forceStop(prefs)
             case .restart:
                 guard server?.isRunning == true else { throw DesktopError.message("请先接管或启动本机服务。") }
                 let mounted = prefs.profiles.filter { nfsMounted($0.mountURL) }
@@ -203,8 +204,10 @@ private final class Supervisor {
                 try updated.save()
             case .mount:
                 try mount(try savedProfile(request, in: prefs), prefs)
-            case .unmount, .forceUnmount:
-                try unmount(try savedProfile(request, in: prefs), prefs, forceIfBusy: request.action == .forceUnmount)
+            case .unmount:
+                try unmount(try savedProfile(request, in: prefs), prefs)
+            case .forceUnmount:
+                try forceUnmount(try savedProfile(request, in: prefs))
             case .saveMount:
                 try saveMount(request, prefs)
             case .removeMount, .removeMountAndClearCache:
@@ -219,7 +222,7 @@ private final class Supervisor {
             return AgentReply(status: status())
         } catch let busy as BusyMount {
             return AgentReply(status: status(), error: busy.message,
-                              canForceUnmount: request.action == .unmount && busy.canForce ? true : nil)
+                              canForceUnmount: request.action == .unmount ? true : nil)
         } catch {
             return AgentReply(status: status(), error: error.localizedDescription)
         }
@@ -498,6 +501,36 @@ private final class Supervisor {
         lastFailure = nil
     }
 
+    private var canForceStopServer: Bool { server?.isRunning == true || desiredServer }
+
+    private func forceStop(_ prefs: Preferences) throws {
+        guard canForceStopServer else { return }
+        desiredServer = false
+        if let process = server {
+            try killChild(process, failure: "OpenList 进程仍在运行，强制停止失败。")
+        }
+        server = nil
+        lastFailure = nil
+
+        // The stop is complete even if macOS refuses to detach one of the volumes.
+        var failures: [String] = []
+        for profile in prefs.profiles where workers[profile.id]?.isRunning == true || nfsMounted(profile.mountURL) {
+            do { try forceUnmount(profile) }
+            catch { failures.append(error.localizedDescription) }
+        }
+        if !failures.isEmpty {
+            throw DesktopError.message("OpenList 已停止，部分挂载未能卸载。\n" + failures.joined(separator: "\n"))
+        }
+    }
+
+    private func killChild(_ process: Process, failure: String) throws {
+        guard process.isRunning else { return }
+        guard kill(process.processIdentifier, SIGKILL) == 0 || errno == ESRCH,
+              waitFor(5, until: { !process.isRunning }) else {
+            throw DesktopError.message(failure)
+        }
+    }
+
     private func takeOver(_ prefs: inout Preferences) throws {
         if server?.isRunning == true { return }
         let config = try ServerConfig(directory: prefs.dataURL)
@@ -748,8 +781,7 @@ private final class Supervisor {
         }
     }
 
-    private func unmount(_ profile: MountProfile, _ prefs: Preferences,
-                         discardingWrites: Bool = false, forceIfBusy: Bool = false) throws {
+    private func unmount(_ profile: MountProfile, _ prefs: Preferences, discardingWrites: Bool = false) throws {
         if nfsMounted(profile.mountURL) {
             if discardingWrites {
                 guard workers[profile.id]?.isRunning == true else {
@@ -758,12 +790,22 @@ private final class Supervisor {
             } else {
                 try checkIdle(profile, prefs)
             }
-            try detachMount(profile, prefs, forceIfBusy: forceIfBusy)
+            try detachMount(profile, force: false)
         }
+        try stopMountWorker(profile, force: false)
+    }
+
+    private func forceUnmount(_ profile: MountProfile) throws {
+        if nfsMounted(profile.mountURL) { try detachMount(profile, force: true) }
+        try stopMountWorker(profile, force: true)
+    }
+
+    private func stopMountWorker(_ profile: MountProfile, force: Bool) throws {
         if let process = workers[profile.id], process.isRunning {
             process.terminate()
-            guard waitFor(5, until: { !process.isRunning }) else {
-                throw DesktopError.message("rclone 正在退出。")
+            if !waitFor(force ? 2 : 5, until: { !process.isRunning }) {
+                guard force else { throw DesktopError.message("rclone 正在退出。") }
+                try killChild(process, failure: "rclone 进程仍在运行，强制退出失败。")
             }
         }
         workers[profile.id] = nil
@@ -771,37 +813,26 @@ private final class Supervisor {
         recent[profile.id] = MountStatus("未挂载")
     }
 
-    private func detachMount(_ profile: MountProfile, _ prefs: Preferences, forceIfBusy: Bool) throws {
+    private func detachMount(_ profile: MountProfile, force: Bool) throws {
         let path = profile.mountURL.path
-        let environment = ["LC_ALL": "C"]
-        let result = try run("/sbin/umount", [path], environment: environment)
+        let result = try run("/sbin/umount", force ? ["-f", path] : [path], environment: ["LC_ALL": "C"])
         guard nfsMounted(profile.mountURL) else { return }
-        guard result.output.localizedCaseInsensitiveContains("resource busy")
-                || result.output.localizedCaseInsensitiveContains("device busy") else {
-            let detail = result.output.split(separator: "\n").first.map { "（\($0)）" } ?? ""
-            throw DesktopError.message("macOS 未能卸载「\(profile.name)」。\(detail)")
-        }
-
-        let use = openMountFiles(profile.mountURL)
-        let knownOwner = workers[profile.id]?.isRunning == true
-        let canForce = knownOwner && use.onlyReaders && !hasPendingCache(profile)
-        let holder = use.names.isEmpty ? "macOS 报告挂载点仍被占用。" : "「\(use.names.joined(separator: "、"))」仍在使用此挂载。"
-        let message = "\(holder)请关闭相关应用或文件后重试。"
-        guard forceIfBusy else { throw BusyMount(message: message, canForce: canForce) }
-        guard canForce else {
-            throw DesktopError.message("\(holder)无法确认当前占用均为只读且缓存已写回，暂时无法强制卸载。")
-        }
-        try checkIdle(profile, prefs)
-        let forced = try run("/sbin/umount", ["-f", path], environment: environment)
-        guard !nfsMounted(profile.mountURL) else {
-            let detail = forced.output.split(separator: "\n").first.map { "（\($0)）" } ?? ""
+        let detail = result.output.split(separator: "\n").first.map { "（\($0)）" } ?? ""
+        if force {
             throw DesktopError.message("macOS 未能强制卸载「\(profile.name)」。\(detail)")
         }
+        guard result.output.localizedCaseInsensitiveContains("resource busy")
+                || result.output.localizedCaseInsensitiveContains("device busy") else {
+            throw DesktopError.message("macOS 未能卸载「\(profile.name)」。\(detail)")
+        }
+        let names = openMountApplications(profile.mountURL)
+        let holder = names.isEmpty ? "macOS 报告挂载点仍被占用。" : "「\(names.joined(separator: "、"))」仍在使用此挂载。"
+        throw BusyMount(message: "\(holder)请关闭相关应用或文件后重试。")
     }
 
-    private func openMountFiles(_ url: URL) -> (names: [String], onlyReaders: Bool) {
-        guard let result = try? run("/usr/sbin/lsof", ["-nP", "-S", "2", "-Fpcfa", "+f", "--", url.path], timeout: 3) else {
-            return ([], false)
+    private func openMountApplications(_ url: URL) -> [String] {
+        guard let result = try? run("/usr/sbin/lsof", ["-nP", "-b", "-w", "-S", "2", "-Fpc", "+f", "--", url.path], timeout: 3) else {
+            return []
         }
         let lines = result.output.split(separator: "\n")
         var pid: Int32?
@@ -815,12 +846,7 @@ private final class Supervisor {
                 names.insert(app.map { String($0.dropLast(4)) } ?? String(line.dropFirst()) + " (PID \(pid))")
             }
         }
-        let descriptors = lines.filter { $0.first == "f" }
-        let modes = lines.filter { $0.first == "a" }
-        let fieldTags: Set<Character> = ["p", "c", "f", "a"]
-        let onlyReaders = result.status == 0 && !descriptors.isEmpty && modes.count == descriptors.count
-            && modes.allSatisfy { $0 == "ar" } && lines.allSatisfy { $0.first.map(fieldTags.contains) == true }
-        return (Array(names.sorted().prefix(4)), onlyReaders)
+        return Array(names.sorted().prefix(4))
     }
 
     private func unmountAll(_ prefs: Preferences) throws {
@@ -846,7 +872,8 @@ private final class Supervisor {
             }
             return (profile.id, info)
         }
-        return AgentStatus(mode: mode, message: lastFailure, mounts: Dictionary(uniqueKeysWithValues: mounts))
+        return AgentStatus(mode: mode, message: lastFailure, mounts: Dictionary(uniqueKeysWithValues: mounts),
+                           canForceStop: canForceStopServer)
     }
 }
 

@@ -214,8 +214,17 @@
 "在 Finder 中打开" = "Open in Finder";
 "卸载" = "Unmount";
 "强制卸载" = "Force Unmount";
+"强制卸载…" = "Force Unmount…";
+"强制卸载挂载？" = "Force Unmount the Volume?";
+"将断开「%@」。%@" = "Disconnect “%@”. %@";
+"强制停止…" = "Force Stop…";
+"强制停止" = "Force Stop";
+"强制停止 OpenList？" = "Force Stop OpenList?";
+"正在读写此挂载的应用会失去连接。磁盘上的缓存会保留，仍在写入的数据可能丢失。" = "Apps reading or writing this volume will lose access. The disk cache is kept. Writes still in progress may be lost.";
+"将立即停止 OpenList 并尝试卸载 Finder 挂载。正在执行的任务会中断。磁盘上的缓存会保留，仍在写入的数据可能丢失。" = "Stop OpenList immediately and attempt to unmount its Finder volumes. Running tasks will be interrupted. The disk cache is kept. Writes still in progress may be lost.";
 "挂载仍被占用" = "Volume Is Still in Use";
 "挂载设置…" = "Mount Settings…";
+"挂载操作" = "Mount Actions";
 "移除挂载配置？" = "Remove Mount Configuration?";
 "移除配置…" = "Remove Configuration…";
 "移除配置" = "Remove Configuration";
@@ -369,6 +378,9 @@
 "OpenList 在 30 秒内未响应健康检查。请查看服务日志。" = "OpenList did not pass its health check within 30 seconds. Check the service log.";
 "OpenList 在就绪前退出（%@ %@）。请查看服务日志。" = "OpenList exited before it was ready (%@ %@). Check the service log.";
 "OpenList 正在停止，请稍后重试。" = "OpenList is stopping. Try again shortly.";
+"OpenList 进程仍在运行，强制停止失败。" = "OpenList is still running. Force Stop failed.";
+"OpenList 已强制停止。" = "OpenList was forcibly stopped.";
+"OpenList 已停止，部分挂载未能卸载。\n%@" = "OpenList stopped. Some volumes could not be unmounted.\n%@";
 "OpenList 进程已经变化，请刷新状态。" = "The OpenList process changed. Refresh its status.";
 "WebDAV 连接失败。请检查账号、权限及目录。" = "WebDAV connection failed. Check the account, permissions, and folder.";
 "macOS 报告挂载点仍被占用。" = "macOS reports that the mount point is still in use.";
@@ -377,6 +389,7 @@
 "rclone 无法读取 WebDAV 凭据。" = "rclone couldn't read the WebDAV credentials.";
 "rclone 未能建立 NFS 挂载。请查看挂载日志。" = "rclone couldn't create the NFS mount. Check the mount log.";
 "rclone 正在退出。" = "rclone is exiting.";
+"rclone 进程仍在运行，强制退出失败。" = "rclone is still running. Force Quit failed.";
 "「%@」有待写回项目，或暂时无法确认写回状态。" = "“%@” has pending writes, or its writeback status is unavailable.";
 "原 OpenList 进程尚未退出。" = "The original OpenList process is still running.";
 "后台请求格式无效。" = "The background request format is invalid.";
@@ -426,7 +439,4 @@
 "「%@」仍在使用此挂载。" = "“%@” is still using this volume.";
 "请关闭相关应用或文件后重试。" = "Close the relevant apps or files and try again.";
 "%@请关闭相关应用或文件后重试。" = "%@ Close the relevant apps or files and try again.";
-"无法确认当前占用均为只读且缓存已写回，暂时无法强制卸载。" = "Force unmount is unavailable until writeback is complete and open files are confirmed to be read only.";
-"%@无法确认当前占用均为只读且缓存已写回，暂时无法强制卸载。" = "%@ Force unmount is unavailable until writeback is complete and open files are confirmed to be read only.";
-"如果强制卸载，正在读取的应用可能会收到文件访问错误。" = "Forcing an unmount may cause file access errors in apps using the volume.";
 "新版" = "new version";

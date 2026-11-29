@@ -264,7 +264,7 @@ struct DesktopWindow: View {
             }
         } message: {
             if model.blockedUnmount != nil {
-                Text(L(model.error ?? "") + " " + L("如果强制卸载，正在读取的应用可能会收到文件访问错误。"))
+                Text(L(model.error ?? "") + " " + L(forceUnmountNotice))
             } else {
                 Text(L(model.error ?? ""))
             }
