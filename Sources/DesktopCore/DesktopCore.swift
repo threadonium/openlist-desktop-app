@@ -66,6 +66,7 @@ public struct Preferences: Codable, Equatable {
     public var overviewFirst = false
     public var managed = false
     public var profiles: [MountProfile] = []
+    public var appCachePolicy: CachePolicy?
 
     public init() {}
 
@@ -98,6 +99,7 @@ public struct MountProfile: Codable, Identifiable, Equatable {
     public var readOnly: Bool
     public var automatic: Bool
     public var username: String
+    public var cachePolicy: CachePolicy?
 
     public init(name: String, remotePath: String, readOnly: Bool = false, automatic: Bool, username: String) {
         self.name = name
@@ -129,7 +131,8 @@ public enum CloudPath {
     }
 
     public static func child(_ name: String, of directory: String) throws -> String {
-        guard !name.isEmpty, !name.contains("/"), !name.contains("\\"), name != ".", name != ".." else {
+        guard !name.isEmpty, !name.contains("/"), !name.contains("\\"), !name.contains("\0"),
+              name != ".", name != ".." else {
             throw DesktopError.message("请输入有效的文件名。")
         }
         return "/" + (try parts(directory) + [name]).joined(separator: "/")
@@ -141,6 +144,15 @@ public enum CloudPath {
 
     public static func encoded(_ path: String) -> String {
         path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(.init(charactersIn: "%;"))) ?? path
+    }
+
+    public static func parent(_ path: String) throws -> String {
+        "/" + (try parts(path)).dropLast().joined(separator: "/")
+    }
+
+    public static func isWithin(_ path: String, directory: String) throws -> Bool {
+        let parent = try parts(directory)
+        return try parts(path).starts(with: parent)
     }
 }
 
@@ -227,7 +239,7 @@ public struct ServerConfig {
 public struct AgentRequest: Codable {
     public enum Action: String, Codable {
         case status, opened, start, stop, restart, takeOver, saveConfig, savePreferences
-        case mount, unmount, forceUnmount, saveMount, removeMount, removeMountAndClearCache, clearMountCache
+        case mount, unmount, forceUnmount, saveMount, removeMount, removeMountAndClearCache, clearMountCache, finderQueue
     }
     public var action: Action
     public var profile: MountProfile?
@@ -253,6 +265,7 @@ public struct MountStatus: Codable, Equatable {
     public var uploading: Int?
     public var failed: Int?
     public var hasCache: Bool?
+    public var cachePolicyApplied: Bool?
     public init(_ state: String, mounted: Bool = false, queued: Int? = nil, uploading: Int? = nil, failed: Int? = nil) {
         self.state = state
         self.mounted = mounted
@@ -277,11 +290,23 @@ public struct AgentReply: Codable {
     public var status: AgentStatus
     public var error: String?
     public var canForceUnmount: Bool?
-    public init(status: AgentStatus, error: String? = nil, canForceUnmount: Bool? = nil) {
+    public var finderQueues: [UUID: [FinderWriteback]]?
+    public init(status: AgentStatus, error: String? = nil, canForceUnmount: Bool? = nil,
+                finderQueues: [UUID: [FinderWriteback]]? = nil) {
         self.status = status
         self.error = error
         self.canForceUnmount = canForceUnmount
+        self.finderQueues = finderQueues
     }
+}
+
+public struct FinderWriteback: Codable, Equatable, Identifiable {
+    public let id: Int64
+    public let name: String
+    public let size: Int64
+    public let tries: Int
+    public let uploading: Bool
+    public var bytesWritten: Int64?
 }
 
 @objc public protocol DesktopService {

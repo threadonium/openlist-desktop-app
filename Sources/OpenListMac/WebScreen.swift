@@ -8,16 +8,18 @@ struct WebSession {
     var token = ""
     let dataStore = WKWebsiteDataStore.nonPersistent()
 
-    func bootstrapScript(for base: URL) -> WKUserScript? {
-        guard !token.isEmpty, let data = try? JSONEncoder().encode([base.absoluteString, token]) else { return nil }
+    func bootstrapScript(for base: URL, language: AppLanguage) -> WKUserScript? {
+        guard let data = try? JSONEncoder().encode([base.absoluteString, token, language.webCode]) else { return nil }
         let arguments = String(decoding: data, as: UTF8.self)
         let script = #"""
             (() => {
-                const [address, token] = \#(arguments);
+                const [address, token, lang] = \#(arguments);
                 const base = new URL(address);
                 const root = base.pathname.replace(/\/+$/, "");
                 if (location.origin !== base.origin ||
                     (root && location.pathname !== root && !location.pathname.startsWith(root + "/"))) return;
+                localStorage.setItem("lang", lang);
+                if (!token) return;
                 const key = "openlist-mac-session-initialized";
                 if (localStorage.getItem(key)) return;
                 localStorage.setItem("token", token);
@@ -30,6 +32,7 @@ struct WebSession {
 
 struct WebScreen: View {
     @ObservedObject var model: AppModel
+    @AppStorage(AppLanguage.preference) private var language = AppLanguage.chinese
     @ViewState private var reload = 0
     @ViewState private var navigation = 0
     @ViewState private var loading = false
@@ -54,11 +57,11 @@ struct WebScreen: View {
             }
             Divider()
             if let pageError {
-                Text(pageError).font(.callout).foregroundStyle(.secondary)
+                Text(L(pageError)).font(.callout).foregroundStyle(.secondary)
                     .padding(10).frame(maxWidth: .infinity, alignment: .leading)
             }
             if model.available, let base = model.baseURL, let url {
-                EmbeddedOpenList(url: url, base: base, session: model.webSession, navigation: navigation,
+                EmbeddedOpenList(url: url, base: base, session: model.webSession, language: language, navigation: navigation,
                                  revision: reload, loading: $loading, error: $pageError)
                     .id(model.webSession.id)
             } else {
@@ -72,6 +75,7 @@ private struct EmbeddedOpenList: NSViewRepresentable {
     let url: URL
     let base: URL
     let session: WebSession
+    let language: AppLanguage
     let navigation: Int
     let revision: Int
     @Binding var loading: Bool
@@ -82,7 +86,7 @@ private struct EmbeddedOpenList: NSViewRepresentable {
     func makeNSView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = session.dataStore
-        if let script = session.bootstrapScript(for: base) {
+        if let script = session.bootstrapScript(for: base, language: language) {
             configuration.userContentController.addUserScript(script)
         }
         let view = WKWebView(frame: .zero, configuration: configuration)
@@ -96,11 +100,17 @@ private struct EmbeddedOpenList: NSViewRepresentable {
         let coordinator = context.coordinator
         let changedURL = coordinator.parent.url != url || coordinator.parent.navigation != navigation
         let changedRevision = coordinator.parent.revision != revision
+        let changedScript = coordinator.parent.language != language || coordinator.parent.base != base
         coordinator.parent = self
+        if changedScript {
+            let controller = view.configuration.userContentController
+            controller.removeAllUserScripts()
+            if let script = session.bootstrapScript(for: base, language: language) { controller.addUserScript(script) }
+        }
         if !coordinator.loaded || changedURL {
             coordinator.loaded = true
             view.load(URLRequest(url: url))
-        } else if changedRevision {
+        } else if changedRevision || changedScript {
             view.reload()
         }
     }

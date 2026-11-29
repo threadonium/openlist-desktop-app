@@ -25,7 +25,7 @@ struct OverviewScreen: View {
                                 .frame(width: 42)
                             VStack(alignment: .leading, spacing: 5) {
                                 Text("OpenList").font(.title3.weight(.semibold))
-                                Text(model.status.mode).foregroundStyle(.secondary)
+                                Text(L(model.status.mode)).foregroundStyle(.secondary)
                             }
                             Spacer()
                             if model.acting { ProgressView().controlSize(.small) }
@@ -41,7 +41,7 @@ struct OverviewScreen: View {
                             }
                         }
                         if let message = model.status.message {
-                            Text(message).font(.callout).foregroundStyle(.orange).padding(.top, 6)
+                            Text(L(message)).font(.callout).foregroundStyle(.orange).padding(.top, 6)
                         }
                         if model.helperApproval {
                             Button("在系统设置中开启后台权限", action: model.openBackgroundSettings)
@@ -75,11 +75,11 @@ struct OverviewScreen: View {
                             } else {
                                 ForEach(model.transferring) { transfer in
                                     HStack {
-                                        Text(transfer.action).foregroundStyle(.secondary)
+                                        Text(L(transfer.action)).foregroundStyle(.secondary)
                                         Text(transfer.name).lineLimit(1)
                                         Spacer()
                                         if let fraction = transfer.fraction { ProgressView(value: fraction).frame(width: 100) }
-                                        Text(transfer.status).foregroundStyle(transfer.status == "失败" ? .red : .secondary)
+                                        Text(L(transfer.phase.rawValue)).foregroundStyle(transfer.phase == .failed ? .red : .secondary)
                                     }.font(.callout)
                                 }
                             }
@@ -103,8 +103,8 @@ struct OverviewScreen: View {
     }
 
     private func location(_ label: String, _ value: String) -> some View {
-        LabeledContent(label) {
-            Text(value.isEmpty ? "尚未找到" : value).lineLimit(1).truncationMode(.middle)
+        LabeledContent(L(label)) {
+            Text(value.isEmpty ? L("尚未找到") : value).lineLimit(1).truncationMode(.middle)
                 .help(value).textSelection(.enabled)
         }.font(.caption)
     }
@@ -128,11 +128,11 @@ struct ServerConfigSheet: View {
             if model.status.mode == "已连接 · 外部实例" {
                 Text("接管实例后即可保存配置。").font(.callout).foregroundStyle(.secondary)
             }
-            if let error = model.error { Text(error).font(.callout).foregroundStyle(.red) }
+            if let error = model.error { Text(L(error)).font(.callout).foregroundStyle(.red) }
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(model.status.mode == "后台运行中" ? "保存并重启" : "保存配置") {
+                Button(L(model.status.mode == "后台运行中" ? "保存并重启" : "保存配置")) {
                     Task {
                         model.error = nil
                         await model.command(.init(.saveConfig, fields: draft))
@@ -202,7 +202,7 @@ struct MountScreen: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(profile.name).font(.headline)
                     Text(profile.remotePath).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                    Text("\(profile.readOnly ? "只读" : "读写 · 可上传") · \(status?.state ?? "未挂载")")
+                    Text("\(L(profile.readOnly ? "只读" : "读写 · 可上传")) · \(L(status?.state ?? "未挂载"))")
                         .foregroundStyle(status?.failed ?? 0 > 0 ? .orange : .secondary)
                     if let status, let queued = status.queued, let uploading = status.uploading, queued + uploading > 0 {
                         Text("\(queued) 项待上传 · \(uploading) 项上传中").foregroundStyle(.secondary)
@@ -246,18 +246,18 @@ struct MountSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
-            Text(existing == nil ? "新建 Finder 挂载" : "编辑 Finder 挂载").font(.title2.weight(.semibold))
+            Text(L(existing == nil ? "新建 Finder 挂载" : "编辑 Finder 挂载")).font(.title2.weight(.semibold))
             Form {
                 TextField("名称", text: $name)
                 HStack {
                     TextField("OpenList 目录", text: $path, prompt: Text("/网盘/目录")).disabled(existing != nil)
                     if existing == nil {
-                        Button(browsing ? "收起目录" : "选择目录…") { browsing.toggle() }
+                        Button(L(browsing ? "收起目录" : "选择目录…")) { browsing.toggle() }
                     }
                 }
                 if browsing { MountDirectoryPicker(api: model.api, path: $path) }
                 TextField("WebDAV 用户名", text: $username)
-                SecureField(existing == nil ? "WebDAV 密码" : "新密码（可留空）", text: $password)
+                SecureField(L(existing == nil ? "WebDAV 密码" : "新密码（可留空）"), text: $password)
                 Picker("访问权限", selection: $readOnly) {
                     Text("读写，可上传").tag(false)
                     Text("只读").tag(true)
@@ -265,14 +265,14 @@ struct MountSheet: View {
                 Toggle("OpenList 就绪后自动挂载", isOn: $automatic)
             }
             if let existing, model.status.mounts[existing.id]?.mounted == true {
-                Text(existing.readOnly != readOnly ? "保存后会重新挂载。请先完成传输并关闭正在使用的文件。"
-                     : "账号和密码将在下次挂载时生效。").font(.caption).foregroundStyle(.secondary)
+                Text(L(existing.readOnly != readOnly ? "保存后会重新挂载。请先完成传输并关闭正在使用的文件。"
+                     : "账号和密码将在下次挂载时生效。")).font(.caption).foregroundStyle(.secondary)
             }
-            if let error { Text(error).font(.callout).foregroundStyle(.red) }
+            if let error { Text(L(error)).font(.callout).foregroundStyle(.red) }
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(existing == nil ? (readOnly ? "只读挂载" : "读写挂载") : "保存") { Task { await save() } }
+                Button(L(existing == nil ? (readOnly ? "只读挂载" : "读写挂载") : "保存")) { Task { await save() } }
                     .keyboardShortcut(.defaultAction)
                     .disabled(model.acting || name.isEmpty || path.isEmpty || username.isEmpty
                               || (existing?.username != username && password.isEmpty))
@@ -350,7 +350,7 @@ private struct MountDirectoryPicker: View {
                 if loading { ProgressView().controlSize(.small) }
             }
             if let error {
-                Text(error).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text(L(error)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else if !loading && folders.isEmpty {
                 Text("没有子目录").foregroundStyle(.secondary)
             } else {

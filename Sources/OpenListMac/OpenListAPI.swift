@@ -109,6 +109,13 @@ struct DriverInfo: Decodable {
     let additional: [DriverField]?
 }
 
+struct RemoteFileTask: Decodable {
+    let id: String
+    let state: Int
+    let progress: Double?
+    let error: String?
+}
+
 struct OpenListAPI {
     let base: URL
     var token = ""
@@ -186,6 +193,19 @@ struct OpenListAPI {
 
     func mutate(_ path: String, _ body: [String: JSONValue] = [:], query: [URLQueryItem] = []) async throws {
         _ = try await call(path, as: JSONValue.self, method: "POST", body: body, query: query)
+    }
+
+    func relocate(_ operation: FileOperation, name: String, from source: String, to destination: String) async throws -> [RemoteFileTask] {
+        struct Receipt: Decodable { let tasks: [RemoteFileTask]? }
+        return try await call("fs/\(operation == .move ? "move" : "copy")", as: Receipt.self, method: "POST", body: [
+            "src_dir": .string(source), "dst_dir": .string(destination), "names": .array([.string(name)]),
+            "overwrite": .bool(false), "skip_existing": .bool(false)
+        ])?.tasks ?? []
+    }
+
+    func fileTaskInfo(_ id: String, operation: FileOperation) async throws -> RemoteFileTask? {
+        try await call("task/\(operation == .move ? "move" : "copy")/info", as: RemoteFileTask.self,
+                       method: "POST", query: [URLQueryItem(name: "tid", value: id)])
     }
 
     func ping() async -> Bool {
@@ -274,8 +294,15 @@ struct OpenListAPI {
         guard let url = components.url else { throw DesktopError.message("无法生成下载地址。") }
         var request = URLRequest(url: url)
         if !token.isEmpty { request.setValue(token, forHTTPHeaderField: "Authorization") }
-        let (temp, response) = try await Self.session.download(for: request, delegate: progress)
+        let (temp, response): (URL, URLResponse)
+        do { (temp, response) = try await Self.session.download(for: request, delegate: progress) }
+        catch where progress.exceededLimit { throw PreviewLimitExceeded() }
         defer { try? FileManager.default.removeItem(at: temp) }
+        try Task.checkCancellation()
+        if let limit = progress.limit {
+            let size = try temp.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            guard size <= limit else { throw PreviewLimitExceeded() }
+        }
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw DesktopError.message("OpenList 下载失败（\((response as? HTTPURLResponse)?.statusCode ?? 0)）。")
         }
@@ -287,18 +314,35 @@ struct OpenListAPI {
     }
 }
 
+struct PreviewLimitExceeded: LocalizedError {
+    var errorDescription: String? { "文件超过快速查看的缓存上限。" }
+}
+
 final class UploadProgress: NSObject, URLSessionTaskDelegate, URLSessionDownloadDelegate {
-    private let update: (Double) -> Void
-    init(_ update: @escaping (Double) -> Void) { self.update = update }
+    let limit: Int64?
+    private let lock = NSLock()
+    private var overLimit = false
+    var exceededLimit: Bool { lock.withLock { overLimit } }
+    private let update: (Int64, Int64?) -> Void
+    init(limit: Int64? = nil, _ update: @escaping (Int64, Int64?) -> Void) {
+        self.limit = limit
+        self.update = update
+    }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64,
                     totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
-        if totalBytesExpectedToSend > 0 { update(Double(totalBytesSent) / Double(totalBytesExpectedToSend)) }
+        update(totalBytesSent, totalBytesExpectedToSend > 0 ? totalBytesExpectedToSend : nil)
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
                     totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
-        if totalBytesExpectedToWrite > 0 { update(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)) }
+        if let limit, totalBytesWritten > limit || totalBytesExpectedToWrite > limit {
+            lock.withLock { overLimit = true }
+            update(totalBytesWritten, totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : nil)
+            downloadTask.cancel()
+            return
+        }
+        update(totalBytesWritten, totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : nil)
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}

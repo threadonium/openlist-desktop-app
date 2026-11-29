@@ -33,7 +33,7 @@ struct StorageScreen: View {
             } else if model.loadingStorages && model.storages.isEmpty {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let error = model.storageError, model.storages.isEmpty {
-                ContentUnavailableView("无法读取存储", systemImage: "exclamationmark.triangle", description: Text(error))
+                ContentUnavailableView("无法读取存储", systemImage: "exclamationmark.triangle", description: Text(L(error)))
             } else if model.storages.isEmpty {
                 ContentUnavailableView {
                     Label("还没有存储", systemImage: "externaldrive")
@@ -48,7 +48,7 @@ struct StorageScreen: View {
                         HStack(spacing: 7) {
                             Circle().fill(item.disabled ? Color.gray : working(item) ? Color.green : Color.orange)
                                 .frame(width: 7, height: 7)
-                            Text(item.disabled ? "已停用" : working(item) ? "工作中" : item.status)
+                            Text(item.disabled ? L("已停用") : working(item) ? L("工作中") : item.status)
                                 .lineLimit(1).help(item.status)
                         }
                     }.width(min: 90, ideal: 120)
@@ -59,7 +59,7 @@ struct StorageScreen: View {
                         Button("浏览文件") { browse(item.path) }.disabled(item.disabled)
                         Button("挂载到 Finder…") { mount(item.path) }.disabled(item.disabled)
                         Button("编辑…") { draft = StorageDraft(storage: item) }
-                        Button(item.disabled ? "启用" : "停用") {
+                        Button(L(item.disabled ? "启用" : "停用")) {
                             Task { await model.changeStorage(item, action: item.disabled ? "enable" : "disable") }
                         }
                     }
@@ -136,7 +136,7 @@ private struct StorageEditor: View {
             }
             .formStyle(.grouped)
             if let error {
-                Text(error).font(.callout).foregroundStyle(.red).frame(maxWidth: .infinity, alignment: .leading)
+                Text(L(error)).font(.callout).foregroundStyle(.red).frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 20).padding(.bottom, 8)
             }
             Divider()
@@ -163,7 +163,7 @@ private struct StorageEditor: View {
     }
 
     @ViewBuilder private func field(_ field: DriverField, values: Binding<[String: JSONValue]>) -> some View {
-        let label = title(field.name)
+        let label = L(title(field.name))
         let current = Binding(
             get: { values.wrappedValue[field.name] ?? field.initial },
             set: { values.wrappedValue[field.name] = $0 }
@@ -177,8 +177,8 @@ private struct StorageEditor: View {
                                                 set: { current.wrappedValue = .integer($0) }), format: .number.grouping(.never))
             } else if !field.choices.isEmpty {
                 Picker(label, selection: text) {
-                    if !field.choices.contains(text.wrappedValue) { Text(text.wrappedValue.isEmpty ? "默认" : text.wrappedValue).tag(text.wrappedValue) }
-                    ForEach(field.choices, id: \.self) { Text(title($0)).tag($0) }
+                    if !field.choices.contains(text.wrappedValue) { Text(text.wrappedValue.isEmpty ? L("默认") : text.wrappedValue).tag(text.wrappedValue) }
+                    ForEach(field.choices, id: \.self) { Text(L(title($0))).tag($0) }
                 }
             } else if field.secret {
                 SecureField(label, text: text)

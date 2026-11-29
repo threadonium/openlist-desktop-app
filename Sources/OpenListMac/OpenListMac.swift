@@ -6,13 +6,14 @@ import SwiftUI
 typealias ViewState<Value> = State<Value>
 
 enum DesktopPage: String, CaseIterable, Identifiable {
-    case files = "文件", storages = "存储", mounts = "挂载", overview = "服务总览", web = "高级管理"
+    case files = "文件", storages = "存储", mounts = "挂载", transfers = "传输", overview = "服务总览", web = "高级管理"
     var id: Self { self }
     var icon: String {
         switch self {
         case .files: return "folder"
         case .storages: return "externaldrive"
         case .mounts: return "network"
+        case .transfers: return "arrow.up.arrow.down"
         case .overview: return "waveform.path.ecg"
         case .web: return "gearshape.2"
         }
@@ -22,31 +23,32 @@ enum DesktopPage: String, CaseIterable, Identifiable {
 @main
 struct OpenListMac: App {
     @NSApplicationDelegateAdaptor(DesktopAppDelegate.self) private var delegate
+    @AppStorage(AppLanguage.preference) private var language = AppLanguage.chinese
 
     private var model: AppModel { delegate.model }
 
     var body: some Scene {
         Window("OpenList Mac", id: "main") {
-            DesktopWindow(model: model) { delegate.openWindow = $0 }
+            DesktopWindow(model: model) { delegate.openWindow = $0 }.environment(\.locale, language.locale)
         }
         .defaultSize(width: 1080, height: 710)
         .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(after: .appSettings) {
                 CheckForUpdatesButton(updates: delegate.updates)
-                Button("刷新文件列表") { model.loadFiles(force: true) }.keyboardShortcut("r")
-                Button("连接 OpenList…") { model.showLogin = true }
+                Button(L("刷新文件列表")) { model.loadFiles(force: true) }.keyboardShortcut("r")
+                Button(L("连接 OpenList…")) { model.showLogin = true }
             }
         }
 
         MenuBarExtra {
-            DesktopMenu(model: model)
+            DesktopMenu(model: model).environment(\.locale, language.locale)
         } label: {
             DesktopMenuLabel(model: model)
         }
 
         Settings {
-            DesktopSettings(model: model, updates: delegate.updates).padding(20)
+            DesktopSettings(model: model, updates: delegate.updates).padding(20).environment(\.locale, language.locale)
         }
     }
 }
@@ -101,9 +103,9 @@ private final class DesktopAppDelegate: NSObject, NSApplicationDelegate {
                 terminating = false
                 sender.reply(toApplicationShouldTerminate: false)
                 let alert = NSAlert()
-                alert.messageText = "暂时无法退出 OpenList Mac"
-                alert.informativeText = error.localizedDescription
-                alert.addButton(withTitle: "好")
+                alert.messageText = L("暂时无法退出 OpenList Mac")
+                alert.informativeText = L(error.localizedDescription)
+                alert.addButton(withTitle: L("好"))
                 sender.activate(ignoringOtherApps: true)
                 alert.runModal()
             }
@@ -123,7 +125,7 @@ private struct CheckForUpdatesButton: View {
     @ObservedObject var updates: AppUpdates
 
     var body: some View {
-        Button("检查 App 更新…", action: updates.check).disabled(!updates.canCheck)
+        Button(L("检查 App 更新…"), action: updates.check).disabled(!updates.canCheck)
     }
 }
 
@@ -141,15 +143,15 @@ struct DesktopMenu: View {
     @Environment(\.openSettings) private var openSettings
 
     var body: some View {
-        Text(model.status.mode)
-        Button("打开 OpenList Mac") {
+        Text(L(model.status.mode))
+        Button(L("打开 OpenList Mac")) {
             presentDesktopWindow { openWindow(id: "main") }
         }
-        Button("启动服务") { Task { await model.command(.init(.start)) } }.disabled(model.available || model.acting)
-        Button("停止服务") { Task { await model.command(.init(.stop)) } }
+        Button(L("启动服务")) { Task { await model.command(.init(.start)) } }.disabled(model.available || model.acting)
+        Button(L("停止服务")) { Task { await model.command(.init(.stop)) } }
             .disabled(model.status.mode != "后台运行中" || model.acting)
         if !model.preferences.profiles.isEmpty {
-            Menu("Finder 挂载") {
+            Menu(L("Finder 挂载")) {
                 ForEach(model.preferences.profiles) { profile in
                     Button(profile.name) { NSWorkspace.shared.open(profile.mountURL) }
                         .disabled(model.status.mounts[profile.id]?.mounted != true)
@@ -157,8 +159,8 @@ struct DesktopMenu: View {
             }
         }
         Divider()
-        Button("设置…") { presentDesktopWindow { openSettings() } }
-        Button("退出 OpenList Mac") { NSApp.terminate(nil) }.keyboardShortcut("q")
+        Button(L("设置…")) { presentDesktopWindow { openSettings() } }
+        Button(L("退出 OpenList Mac")) { NSApp.terminate(nil) }.keyboardShortcut("q")
     }
 }
 
@@ -176,7 +178,7 @@ struct DesktopWindow: View {
                 List(selection: $page) {
                     Section("OpenList") {
                         ForEach(DesktopPage.allCases) { tab in
-                            Label(tab.rawValue, systemImage: tab.icon).tag(tab)
+                            Label(L(tab.rawValue), systemImage: tab.icon).tag(tab)
                         }
                     }
                     if !model.preferences.profiles.isEmpty {
@@ -199,7 +201,7 @@ struct DesktopWindow: View {
                 Divider()
                 HStack(spacing: 8) {
                     Circle().fill(model.available ? .green : .secondary.opacity(0.45)).frame(width: 7, height: 7)
-                    Text(model.status.mode).font(.caption.weight(.medium)).lineLimit(1)
+                    Text(L(model.status.mode)).font(.caption.weight(.medium)).lineLimit(1)
                     Spacer()
                     if let account = model.account {
                         Menu {
@@ -223,7 +225,7 @@ struct DesktopWindow: View {
             case .files:
                 FileBrowser(model: model) { path in
                     mountDraft = MountDraft(path: path)
-                } service: { page = .overview }
+                } service: { page = .overview } transfers: { page = .transfers }
             case .storages:
                 StorageScreen(model: model, browse: { path in
                     model.go(path); page = .files
@@ -232,6 +234,8 @@ struct DesktopWindow: View {
                 })
             case .mounts:
                 MountScreen(model: model) { mountDraft = MountDraft(path: model.path) }
+            case .transfers:
+                TransferScreen(model: model)
             case .overview:
                 OverviewScreen(model: model) { page = .mounts }
             case .web:
@@ -247,7 +251,7 @@ struct DesktopWindow: View {
         }
         .sheet(isPresented: $model.showLogin) { LoginSheet(model: model) }
         .sheet(item: $mountDraft) { draft in MountSheet(model: model, initialPath: draft.path) }
-        .alert(model.blockedUnmount == nil ? "OpenList Mac" : "挂载仍被占用",
+        .alert(model.blockedUnmount == nil ? "OpenList Mac" : L("挂载仍被占用"),
                isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.dismissCommandError() } })) {
             if let profile = model.blockedUnmount {
                 Button("强制卸载", role: .destructive) {
@@ -260,9 +264,9 @@ struct DesktopWindow: View {
             }
         } message: {
             if model.blockedUnmount != nil {
-                Text("\(model.error ?? "") 如果强制卸载，正在读取的应用可能会收到文件访问错误。")
+                Text(L(model.error ?? "") + " " + L("如果强制卸载，正在读取的应用可能会收到文件访问错误。"))
             } else {
-                Text(model.error ?? "")
+                Text(L(model.error ?? ""))
             }
         }
     }
@@ -281,8 +285,8 @@ struct PageHeading<Trailing: View>: View {
     var body: some View {
         HStack(alignment: .center, spacing: 16) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.system(size: 26, weight: .semibold)).lineLimit(1)
-                if let detail { Text(detail).font(.subheadline).foregroundStyle(.secondary).lineLimit(1) }
+                Text(L(title)).font(.system(size: 26, weight: .semibold)).lineLimit(1)
+                if let detail { Text(L(detail)).font(.subheadline).foregroundStyle(.secondary).lineLimit(1) }
             }
             Spacer()
             trailing()
@@ -328,7 +332,7 @@ struct LoginSheet: View {
                 if showOTP { TextField("双因素验证码", text: $otp) }
                 Toggle("保存登录状态", isOn: $remember)
             }
-            if let error { Text(error).foregroundStyle(.red).font(.callout) }
+            if let error { Text(L(error)).foregroundStyle(.red).font(.callout) }
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
@@ -358,10 +362,15 @@ struct DesktopSettings: View {
     @ObservedObject var updates: AppUpdates
     @ViewState private var draft = Preferences()
     @ViewState private var showCache = false
+    @AppStorage(AppLanguage.preference) private var language = AppLanguage.chinese
 
     var body: some View {
         Form {
             Section("使用习惯") {
+                Picker("语言", selection: $language) {
+                    Text(verbatim: "简体中文").tag(AppLanguage.chinese)
+                    Text(verbatim: "English").tag(AppLanguage.english)
+                }
                 Picker("打开时显示", selection: $draft.overviewFirst) {
                     Text("文件").tag(false)
                     Text("服务总览").tag(true)
@@ -391,7 +400,7 @@ struct DesktopSettings: View {
                     .font(.caption).foregroundStyle(.secondary)
                 CheckForUpdatesButton(updates: updates)
                 if let error = updates.error {
-                    Text(error).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    Text(L(error)).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                 }
             }
             Section("依赖管理") {
@@ -406,7 +415,7 @@ struct DesktopSettings: View {
                     ProgressView(progress).controlSize(.small)
                 }
                 if let message = model.brewMessage {
-                    Text(message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    Text(L(message)).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                 }
             }
             Section("安装位置") {
@@ -427,6 +436,7 @@ struct DesktopSettings: View {
         .onChange(of: model.preferences) { old, new in
             if draft == old { draft = new }
             else {
+                if draft.appCachePolicy == old.appCachePolicy { draft.appCachePolicy = new.appCachePolicy }
                 for dependency in AppDependency.allCases where draft[keyPath: dependency.preference] == old[keyPath: dependency.preference] {
                     draft[keyPath: dependency.preference] = new[keyPath: dependency.preference]
                 }
@@ -445,21 +455,21 @@ struct DesktopSettings: View {
                 if !installed {
                     Text("尚未安装").foregroundStyle(.secondary)
                     if Homebrew.detected != nil {
-                        Button(formula?.installedVersion == nil ? "安装" : "使用 Homebrew 版本") {
+                        Button(L(formula?.installedVersion == nil ? "安装" : "使用 Homebrew 版本")) {
                             Task { await model.changeDependency(dependency, .install) }
                         }.disabled(model.acting || model.brewProgress != nil)
                     }
                 } else if managed {
-                    Text(formula?.installedVersion ?? "已安装").foregroundStyle(.secondary)
+                    Text(formula?.installedVersion ?? L("已安装")).foregroundStyle(.secondary)
                     if formula?.pinned == true {
                         Text("已锁定").foregroundStyle(.secondary)
                     } else if formula?.outdated == true {
-                        Button("更新至 \(formula?.versions.stable ?? "新版")") {
+                        Button(String(format: L("更新至 %@"), formula?.versions.stable ?? L("新版"))) {
                             Task { await model.changeDependency(dependency, .upgrade) }
                         }.disabled(model.acting || model.brewProgress != nil)
                     }
                 } else {
-                    Text(model.brewSnapshot == nil ? "已安装" : "自定义安装").foregroundStyle(.secondary)
+                    Text(L(model.brewSnapshot == nil ? "已安装" : "自定义安装")).foregroundStyle(.secondary)
                 }
             }
         }
@@ -467,7 +477,7 @@ struct DesktopSettings: View {
 
     private func pathPicker(_ title: String, value: Binding<String>, detected: String, directory: Bool) -> some View {
         HStack {
-            TextField(title, text: value, prompt: Text(detected.isEmpty ? "尚未找到" : detected))
+            TextField(L(title), text: value, prompt: Text(detected.isEmpty ? L("尚未找到") : detected))
             Button("选择…") {
                 let panel = NSOpenPanel()
                 panel.canChooseFiles = !directory

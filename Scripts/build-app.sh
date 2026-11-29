@@ -31,6 +31,7 @@ install -m 755 "$build/OpenListMac" "$build/OpenListAgent" "$contents/MacOS/"
 ditto "$sparkle" "$contents/Frameworks/Sparkle.framework"
 install -m 644 "$(dirname "$sparkle")/../../LICENSE" "$contents/Resources/Sparkle-LICENSE.txt"
 install -m 644 Packaging/Info.plist "$contents/Info.plist"
+ditto Packaging/en.lproj "$contents/Resources/en.lproj"
 install -m 644 Packaging/local.openlist.mac.background*.plist "$contents/Library/LaunchAgents/"
 swift -module-cache-path "$CLANG_MODULE_CACHE_PATH" Packaging/make-icon.swift "$contents/Resources/OpenListMac.icns"
 

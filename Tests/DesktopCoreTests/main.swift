@@ -27,6 +27,10 @@ let libraryParts = try CloudPath.parts("/百度网盘/Example Library/文件.pdf
 expect(libraryParts == ["百度网盘", "Example Library", "文件.pdf"], "Folder names must not restrict path access.")
 expectError({ _ = try CloudPath.parts("/百度网盘/测试/../文件.pdf") }, "Traversal must fail validation.")
 expectError({ _ = try CloudPath.child("../文件", of: "/百度网盘/测试") }, "Traversal in a name must fail.")
+let parent = try CloudPath.parent("/网盘/文件夹/")
+let descendant = try CloudPath.isWithin("/网盘/文件夹/子目录", directory: "/网盘/文件夹")
+let samePrefix = try CloudPath.isWithin("/网盘/文件夹补充", directory: "/网盘/文件夹")
+expect(parent == "/网盘" && descendant && !samePrefix, "Destination checking must compare complete path components.")
 
 let base = URL(string: "http://127.0.0.1:5244/my-server/dav")!
 let url = try CloudPath.url(base, "/百度网盘/示例文件夹（测试）/a#b%20.txt")
@@ -83,6 +87,51 @@ let cacheRequest = AgentRequest(.clearMountCache, cacheID: UUID())
 let decodedCacheRequest = try JSONDecoder().decode(AgentRequest.self, from: JSONEncoder().encode(cacheRequest))
 expect(decodedCacheRequest.action == .clearMountCache && decodedCacheRequest.cacheID == cacheRequest.cacheID,
        "Cache requests must carry a UUID across the background helper interface.")
+
+let legacyProfile = try JSONDecoder().decode(MountProfile.self, from: Data("""
+{"id":"2342AD21-939A-49E3-97D4-B3407463E375","name":"Fixture","remotePath":"/Fixture","readOnly":false,"automatic":true,"username":"test"}
+""".utf8))
+expect(legacyProfile.cachePolicy == nil && legacyProfile.automatic, "Older mounts must decode with their original settings.")
+let legacyPreferences = try JSONDecoder().decode(Preferences.self, from: Data("""
+{"openlist":"","rclone":"","dataDirectory":"","startOnOpen":true,"startOnLogin":false,"overviewFirst":false,"managed":true,"profiles":[]}
+""".utf8))
+expect(legacyPreferences.appCachePolicy == nil && legacyPreferences.startOnOpen, "Older app preferences must decode without a policy.")
+let limited = CachePolicy(maxMiB: 2, retentionHours: 6)
+expect(limited.maxBytes == 2_097_152 && limited.rcloneArguments == ["--vfs-cache-max-age", "6h", "--vfs-cache-max-size", "2Mi"],
+       "The app and rclone must use the same byte and age units.")
+expectError({ try CachePolicy(maxMiB: 0, retentionHours: 6).validate() }, "Invalid limits must not enter persisted policy.")
+
+let now = Date()
+let expired = previews.appendingPathComponent(UUID().uuidString, isDirectory: true)
+let older = previews.appendingPathComponent(UUID().uuidString, isDirectory: true)
+let newer = previews.appendingPathComponent(UUID().uuidString, isDirectory: true)
+for (folder, hours) in [(expired, 48.0), (older, 6), (newer, 3), (activePreview, 72)] {
+    try Locations.makePrivate(folder)
+    try Data(repeating: 65, count: 700 * 1024).write(to: folder.appendingPathComponent("preview"))
+    try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-hours * 3600)], ofItemAtPath: folder.path)
+    let seconds = Int(now.timeIntervalSince1970 - hours * 3600)
+    var times = [timespec(tv_sec: seconds, tv_nsec: 0), timespec(tv_sec: seconds, tv_nsec: 0)]
+    expect(utimensat(AT_FDCWD, folder.path, &times, 0) == 0, "The preview fixture must have a controlled access date.")
+}
+try LocalCache.trimPreviews(in: previews, temporary: temporary, keeping: [activePreview.resolvingSymlinksInPath()],
+                            policy: CachePolicy(maxMiB: 2), now: now)
+expect(FileManager.default.fileExists(atPath: activePreview.path), "Expiration and quota must never evict the active preview.")
+expect(!FileManager.default.fileExists(atPath: expired.path) && !FileManager.default.fileExists(atPath: older.path)
+       && FileManager.default.fileExists(atPath: newer.path),
+       "Remove expired previews first and then the oldest unprotected previews until the quota is met.")
+
+let timestamp = ISO8601DateFormatter().string(from: now.addingTimeInterval(-48 * 3600))
+try Data("{\"Dirty\":false,\"ATime\":\"\(timestamp)\"}".utf8).write(to: metadataFile)
+let unknown = mountData.appendingPathComponent("unknown.dat")
+let dirty = mountData.appendingPathComponent("dirty.dat")
+try Data([1]).write(to: unknown)
+try Data([1]).write(to: dirty)
+try Data("{\"Dirty\":true,\"ATime\":\"\(timestamp)\"}".utf8).write(to: mountMeta.appendingPathComponent("dirty.dat"))
+try LocalCache.trimDetachedMount(at: mountCache, policy: CachePolicy(), now: now)
+expect(!FileManager.default.fileExists(atPath: cachedFile.path) && !FileManager.default.fileExists(atPath: metadataFile.path),
+       "A confirmed clean expired mount entry must be evicted with its metadata.")
+expect(FileManager.default.fileExists(atPath: unknown.path) && FileManager.default.fileExists(atPath: dirty.path),
+       "Detached cleanup must preserve unpaired and dirty data.")
 
 let configURL = directory.appendingPathComponent("config.json")
 try Data("""

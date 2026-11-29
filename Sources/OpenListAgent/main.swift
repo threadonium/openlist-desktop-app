@@ -133,6 +133,8 @@ private final class Supervisor {
     private var server: Process?
     private var workers: [UUID: Process] = [:]
     private var recent: [UUID: MountStatus] = [:]
+    private var runningCachePolicies: [UUID: CachePolicy] = [:]
+    private var nextCacheSweep = Date.distantPast
     private var desiredServer = false
     private var nextStart = Date.distantPast
     private var lastFailure: String?
@@ -147,6 +149,7 @@ private final class Supervisor {
         for profile in prefs.profiles {
             if let process = workers[profile.id], !process.isRunning {
                 workers[profile.id] = nil
+                runningCachePolicies[profile.id] = nil
                 if recent[profile.id]?.mounted == true { recent[profile.id] = MountStatus("挂载已断开") }
             }
         }
@@ -155,6 +158,10 @@ private final class Supervisor {
                 lastFailure = error.localizedDescription
                 nextStart = Date().addingTimeInterval(15)
             }
+        }
+        if Date() >= nextCacheSweep {
+            nextCacheSweep = Date().addingTimeInterval(30 * 60)
+            trimDetachedCaches(prefs)
         }
     }
 
@@ -192,6 +199,7 @@ private final class Supervisor {
                 updated.profiles = prefs.profiles
                 updated.managed = prefs.managed
                 try validatePreferences(updated, current: prefs)
+                try updated.appCachePolicy?.validate()
                 try updated.save()
             case .mount:
                 try mount(try savedProfile(request, in: prefs), prefs)
@@ -205,6 +213,8 @@ private final class Supervisor {
             case .clearMountCache:
                 guard let id = request.cacheID else { throw DesktopError.message("缺少挂载缓存 ID。") }
                 try clearMountCache(id, prefs)
+            case .finderQueue:
+                return AgentReply(status: AgentStatus(), finderQueues: finderQueues(prefs))
             }
             return AgentReply(status: status())
         } catch let busy as BusyMount {
@@ -212,6 +222,20 @@ private final class Supervisor {
                               canForceUnmount: request.action == .unmount && busy.canForce ? true : nil)
         } catch {
             return AgentReply(status: status(), error: error.localizedDescription)
+        }
+    }
+
+    private func trimDetachedCaches(_ prefs: Preferences) {
+        for profile in prefs.profiles where workers[profile.id]?.isRunning != true {
+            let cache = profile.cacheURL
+            do {
+                guard try cacheExists(cache), !hasMount(at: profile.mountURL, includingDescendants: true),
+                      !hasMount(at: cache, includingDescendants: true), try !cacheHasProcess(cache) else { continue }
+                try Locations.makePrivate(Locations.cache)
+                try LocalCache.trimDetachedMount(at: cache, policy: profile.cachePolicy ?? CachePolicy())
+            } catch {
+                startupLog.notice("Deferred detached cache cleanup for \(profile.id.uuidString, privacy: .public)")
+            }
         }
     }
 
@@ -325,6 +349,7 @@ private final class Supervisor {
         guard let profile = request.profile, !profile.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !profile.username.isEmpty else { throw DesktopError.message("请填写名称、路径和 WebDAV 用户名。") }
         _ = try CloudPath.parts(profile.remotePath)
+        try profile.cachePolicy?.validate()
         let index = prefs.profiles.firstIndex { $0.id == profile.id }
         let previous = index.map { prefs.profiles[$0] }
         let password = request.password.flatMap { $0.isEmpty ? nil : $0 }
@@ -365,6 +390,7 @@ private final class Supervisor {
             do { try mount(profile, updated) }
             catch { throw DesktopError.message("挂载模式已保存，重新挂载失败：\(error.localizedDescription)") }
         }
+        if previous?.cachePolicy != profile.cachePolicy { nextCacheSweep = Date.distantPast }
     }
 
     private func validatePreferences(_ updated: Preferences, current: Preferences) throws {
@@ -620,10 +646,13 @@ private final class Supervisor {
         var args = [
             "nfsmount", remote, profile.mountURL.path, "--config", "/dev/null",
             "--cache-dir", profile.cacheURL.path, "--vfs-cache-mode", "full",
-            "--vfs-cache-max-age", "24h", "--no-modtime", "--dir-cache-time", "30s", "--poll-interval", "0",
+            "--no-modtime", "--dir-cache-time", "30s", "--poll-interval", "0",
             "-o", "soft", "-o", "timeo=10", "-o", "retrans=3",
             "--rc", "--rc-addr", profile.socketURL.path, "--log-level", "INFO"
         ]
+        let policy = profile.cachePolicy ?? CachePolicy()
+        try policy.validate()
+        args += policy.rcloneArguments
         if profile.readOnly { args.append("--read-only") }
         let process = try spawn(prefs.rclonePath, args,
                                 log: Locations.logs.appendingPathComponent("rclone-\(profile.id).log"),
@@ -636,6 +665,7 @@ private final class Supervisor {
             throw DesktopError.message("rclone 未能建立 NFS 挂载。请查看挂载日志。")
         }
         recent[profile.id] = MountStatus("已挂载", mounted: true)
+        runningCachePolicies[profile.id] = policy
     }
 
     private func prepareMountPoint(_ directory: URL) throws {
@@ -680,6 +710,37 @@ private final class Supervisor {
         return current
     }
 
+    private func finderQueues(_ prefs: Preferences) -> [UUID: [FinderWriteback]] {
+        struct Queue: Decodable { let queue: [FinderWriteback]? }
+        struct Stats: Decodable {
+            struct Transfer: Decodable { let name: String; let size: Int64; let bytes: Int64 }
+            let transferring: [Transfer]?
+        }
+        func query(_ endpoint: String, profile: MountProfile) -> Data? {
+            guard let result = try? run(prefs.rclonePath, ["rc", "--unix-socket", profile.socketURL.path, endpoint],
+                                        timeout: 1.5), result.status == 0 else { return nil }
+            return Data(result.output.utf8)
+        }
+        var queues: [UUID: [FinderWriteback]] = [:]
+        for profile in prefs.profiles where !profile.readOnly && nfsMounted(profile.mountURL) {
+            guard let data = query("vfs/queue", profile: profile), let queue = try? JSONDecoder().decode(Queue.self, from: data) else { continue }
+            let items = queue.queue ?? []
+            let active = items.contains(where: \.uploading) ? query("core/stats", profile: profile) : nil
+            let stats = active.flatMap { try? JSONDecoder().decode(Stats.self, from: $0).transferring } ?? []
+            queues[profile.id] = items.map { original in
+                var item = original
+                if item.uploading, item.size > 0 {
+                    let matching = stats.filter { $0.name == item.name && $0.size == item.size }
+                    if matching.count == 1, let transfer = matching.first, (0...item.size).contains(transfer.bytes) {
+                        item.bytesWritten = transfer.bytes
+                    }
+                }
+                return item
+            }
+        }
+        return queues
+    }
+
     private func checkIdle(_ profile: MountProfile, _ prefs: Preferences) throws {
         let info = cacheStatus(profile, prefs)
         guard info.queued == 0, info.uploading == 0, info.failed == 0 else {
@@ -706,6 +767,7 @@ private final class Supervisor {
             }
         }
         workers[profile.id] = nil
+        runningCachePolicies[profile.id] = nil
         recent[profile.id] = MountStatus("未挂载")
     }
 
@@ -779,6 +841,9 @@ private final class Supervisor {
         let mounts = prefs.profiles.map { profile in
             var info = cacheStatus(profile, prefs)
             info.hasCache = try? cacheExists(profile.cacheURL)
+            if info.mounted {
+                info.cachePolicyApplied = runningCachePolicies[profile.id] == (profile.cachePolicy ?? CachePolicy())
+            }
             return (profile.id, info)
         }
         return AgentStatus(mode: mode, message: lastFailure, mounts: Dictionary(uniqueKeysWithValues: mounts))
